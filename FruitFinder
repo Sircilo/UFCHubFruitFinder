@@ -1,0 +1,2555 @@
+--[[
+    UFC Hub  |  by Sircilo
+    Logo or Left Ctrl: open / minimize
+    Tabs: Find Fruit, WebHook, Settings
+    (the code is kept as text so Auto Execute After Hop can save and re-run it)
+]]
+local UFC_SOURCE = [==[
+--[[
+    UFC Hub  |  by Sircilo
+    Logo or Left Ctrl: open / minimize
+    Tabs: Find Fruit, WebHook, Settings
+]]
+
+-- =====================================================================
+-- ===== LOGIC ==========================================================
+-- =====================================================================
+local Fruit = (function()
+--[[
+    UFC Hub | Fruit Finder (logic only, no UI)
+    Finds every fruit in the server, flies to it, picks it up,
+    stores it and hops to another server when none are left.
+
+    ===== API (used by the WindUI part) =====
+    Fruit.SetEnabled(bool)                  -- "Auto Find Fruit" toggle
+    Fruit.Config.Move = "Tween"|"Teleport"  -- movement mode
+    Fruit.Config.TweenSpeed = 200           -- studs per second (300 with a speed accessory)
+    Fruit.Config.AutoStore = true           -- store fruits in the fruit inventory
+    Fruit.Config.AutoHop = true             -- hop when no fruits are left
+    Fruit.Config.HopDelay = 3               -- seconds without fruits before hopping
+    Fruit.SetRarities({"Mythical","Legendary"}) -- rarities to pick up
+    Fruit.FruitList                         -- fruit names for the dropdown
+    Fruit.Hop() / Fruit.StoreAll() / Fruit.GetFruits()
+    Fruit.OnStatus(text)                    -- status callback
+    Fruit.OnFound / OnPicked / OnHop        -- events (used by the webhook)
+    Fruit.EquipSpeedAccessory()             -- equips any owned +80% speed accessory
+    Fruit.OnAccessory(name or nil)          -- called after trying to equip it
+
+    To keep running after a server hop:
+    Fruit.Config.QueueScript = "<your code or loadstring>"  (passed to queue_on_teleport)
+]]
+
+-- ===== SERVICES =====
+if not game:IsLoaded() then game.Loaded:Wait() end
+local Players = game:GetService("Players")
+local RunService = game:GetService("RunService")
+local TweenService = game:GetService("TweenService")
+local TeleportService = game:GetService("TeleportService")
+local HttpService = game:GetService("HttpService")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+
+local genv = getgenv and getgenv() or _G
+if genv.UFCFruit and genv.UFCFruit.Destroy then genv.UFCFruit.Destroy() end
+
+while not Players.LocalPlayer do task.wait() end
+local player = Players.LocalPlayer
+
+-- ===== PUBLIC TABLE =====
+local Fruit = {
+    Config = {
+        Enabled = false,
+        Move = "Tween",          -- "Tween" or "Teleport"
+        TweenSpeed = 200,        -- studs per second without a speed accessory
+        TweenSpeedAccessory = 300, -- studs per second with a +80% speed accessory equipped
+        AutoStore = true,
+        AutoHop = true,
+        HopDelay = 10,           -- countdown (seconds) once every fruit is collected
+        MaxServerTime = 20 * 60, -- hop anyway after 20 minutes in the same server
+        Team = "Marines",        -- team picked when joining a new server
+        AutoAccessory = true,    -- equip a +80% speed accessory when Auto Find Fruit turns on
+        Accessory = "",          -- accessory picked in the UI ("" = auto-detect)
+        ESP = false,             -- name / rarity / distance above every fruit
+        AutoGacha = false,       -- rolls the fruit gacha every 10 minutes
+        PortalTravel = false,    -- use the Portal fruit's C move for far away fruits
+        Rarities = { Mythical = true, Legendary = true, Rare = true, Uncommon = true, Common = true, Unknown = true },
+        QueueScript = nil,       -- code re-executed after hopping
+    },
+    RarityOrder = { "Mythical", "Legendary", "Rare", "Uncommon", "Common", "Unknown" },
+    Filter = {},                 -- allowed names; empty = all
+    Status = "Off",
+    Collected = 0,
+    OnStatus = nil,
+    FruitList = {
+        "Rocket", "Spin", "Blade", "Spring", "Bomb", "Smoke", "Spike", "Flame", "Ice", "Sand",
+        "Dark", "Eagle", "Diamond", "Light", "Rubber", "Ghost", "Magma", "Quake", "Buddha", "Love",
+        "Creation", "Spider", "Sound", "Phoenix", "Portal", "Lightning", "Pain", "Blizzard", "Gravity",
+        "Mammoth", "T-Rex", "Dough", "Shadow", "Venom", "Gas", "Spirit", "Tiger", "Yeti", "Kitsune",
+        "Control", "Dragon",
+    },
+}
+genv.UFCFruit = Fruit
+
+local Config = Fruit.Config
+local conns = {}
+local running = false
+local float, noclipConn, activeTween
+
+-- ===== FILES (visited servers and state) =====
+local VISITED_FILE = "UFCHub/visited.json"
+local STATE_FILE = "UFCHub/state.json"
+local VISITED_TTL = 60 * 60 -- a visited server is skipped for 1 hour
+
+local function ensureFolder()
+    if makefolder and isfolder and not isfolder("UFCHub") then pcall(makefolder, "UFCHub") end
+end
+local function readJson(file)
+    if not (isfile and readfile) then return nil end
+    local ok, data = pcall(function()
+        return isfile(file) and HttpService:JSONDecode(readfile(file)) or nil
+    end)
+    return ok and data or nil
+end
+local function writeJson(file, data)
+    if not writefile then return end
+    ensureFolder()
+    pcall(function() writefile(file, HttpService:JSONEncode(data)) end)
+end
+
+local visited = readJson(VISITED_FILE) or {}
+do -- drop old visits
+    local now = os.time()
+    for id, t in pairs(visited) do
+        if type(t) ~= "number" or now - t > VISITED_TTL then visited[id] = nil end
+    end
+    visited[game.JobId] = now
+    writeJson(VISITED_FILE, visited)
+end
+
+-- ===== UTILITIES =====
+local function setStatus(text)
+    Fruit.Status = text
+    if Fruit.OnStatus then pcall(Fruit.OnStatus, text) end
+end
+local function connect(signal, fn)
+    local c = signal:Connect(function(...)
+        local ok, err = pcall(fn, ...)
+        if not ok then warn("[UFC Hub] " .. tostring(err)) end
+    end)
+    conns[#conns + 1] = c
+    return c
+end
+local function myParts()
+    local char = player.Character
+    local hum = char and char:FindFirstChildOfClass("Humanoid")
+    local hrp = char and char:FindFirstChild("HumanoidRootPart")
+    if hum and hrp and hum.Health > 0 then return char, hum, hrp end
+end
+local function commF()
+    local remotes = ReplicatedStorage:FindFirstChild("Remotes")
+    return remotes and remotes:FindFirstChild("CommF_")
+end
+
+-- "Flame Fruit" -> "Flame"
+local function cleanName(name)
+    local base = name:gsub("%s*Fruit%s*$", ""):gsub("^%s+", ""):gsub("%s+$", "")
+    return base
+end
+-- ===== RARITY =====
+local RARITY = {
+    Rocket = "Common", Spin = "Common", Blade = "Common", Spring = "Common", Bomb = "Common", Smoke = "Common", Spike = "Common",
+    Flame = "Uncommon", Ice = "Uncommon", Sand = "Uncommon", Dark = "Uncommon", Eagle = "Uncommon", Diamond = "Uncommon",
+    Light = "Rare", Rubber = "Rare", Ghost = "Rare", Magma = "Rare", String = "Rare", Barrier = "Rare", Revival = "Rare",
+    Quake = "Legendary", Buddha = "Legendary", Love = "Legendary", Spider = "Legendary", Creation = "Legendary",
+    Sound = "Legendary", Phoenix = "Legendary", Portal = "Legendary", Rumble = "Legendary", Lightning = "Legendary",
+    Pain = "Legendary", Blizzard = "Legendary",
+    Gravity = "Mythical", Mammoth = "Mythical", ["T-Rex"] = "Mythical", Dough = "Mythical", Shadow = "Mythical",
+    Venom = "Mythical", Control = "Mythical", Gas = "Mythical", Spirit = "Mythical", Tiger = "Mythical", Leopard = "Mythical",
+    Yeti = "Mythical", Kitsune = "Mythical", Dragon = "Mythical", Magnet = "Mythical",
+}
+Fruit.RarityColor = {
+    Mythical = "rgb(238,47,50)", Legendary = "rgb(213,43,228)", Rare = "rgb(140,82,255)",
+    Uncommon = "rgb(92,140,211)", Common = "rgb(179,179,179)", Unknown = "rgb(200,200,200)",
+}
+-- spawned fruits are often just called "Fruit": recognise them by their mesh
+local MESH_FRUIT = {
+    ["15124425041"] = "Rocket", ["15123685330"] = "Spin", ["15123613404"] = "Blade", ["15123689268"] = "Spring",
+    ["15123595806"] = "Bomb", ["15123677932"] = "Smoke", ["15124220207"] = "Spike", ["121545956771325"] = "Flame",
+    ["15100433167"] = "Ice", ["15123673019"] = "Sand", ["15123618591"] = "Dark", ["77885466312115"] = "Eagle",
+    ["15112600534"] = "Diamond", ["15123640714"] = "Light", ["15123668008"] = "Rubber", ["15123662036"] = "Ghost",
+    ["15123645682"] = "Magma", ["15123659214"] = "Quake", ["15123606541"] = "Buddha", ["15123643097"] = "Love",
+    ["15123681598"] = "Spider", ["116828771482820"] = "Creation", ["15123679712"] = "Sound", ["15123654553"] = "Phoenix",
+    ["15123656798"] = "Portal", ["15123670514"] = "Rumble", ["15123652069"] = "Pain", ["15123587371"] = "Blizzard",
+    ["15123633312"] = "Gravity", ["15123648309"] = "Mammoth", ["15694681122"] = "T-Rex", ["15123624401"] = "Dough",
+    ["15123675904"] = "Shadow", ["10773719142"] = "Venom", ["15123616275"] = "Control", ["118054805452821"] = "Gas",
+    ["11911905519"] = "Spirit", ["703949232107"] = "Tiger", ["115276580506154"] = "Yeti", ["15487764876"] = "Kitsune",
+    ["95749033139458"] = "Dragon",
+}
+local function knownBase(name)
+    if type(name) ~= "string" or name == "" then return nil end
+    local base = cleanName(name)
+    if RARITY[base] then return base end
+    local first = base:match("^(.-)%-") -- "Dragon-West" -> "Dragon"
+    if first and RARITY[first] then return first end
+    if base:sub(1, 5) == "T-Rex" then return "T-Rex" end
+    return nil
+end
+local idCache = setmetatable({}, { __mode = "k" })
+-- returns base name ("Dragon") and rarity ("Mythical"); unknown fruits give nil, "Unknown"
+function Fruit.Identify(obj)
+    local cached = idCache[obj]
+    if cached and (cached.base or os.clock() - cached.at < 2) then return cached.base, cached.rarity end
+    local base = knownBase(obj:GetAttribute("OriginalName")) or knownBase(obj:GetAttribute("FruitName")) or knownBase(obj.Name)
+    if not base then
+        for _, d in ipairs(obj:GetDescendants()) do
+            local id = (d:IsA("SpecialMesh") or d:IsA("MeshPart")) and d.MeshId or (d:IsA("Animation") and d.AnimationId) or nil
+            local num = id and tostring(id):match("(%d+)")
+            if num and MESH_FRUIT[num] then base = MESH_FRUIT[num] break end
+        end
+    end
+    local rarity = base and RARITY[base] or "Unknown"
+    idCache[obj] = { base = base, rarity = rarity, at = os.clock() }
+    return base, rarity
+end
+function Fruit.RarityOf(name) return RARITY[knownBase(name) or ""] or "Unknown" end
+
+-- fruits that could not be picked up (out of reach, etc.) are skipped so they don't block the hop
+local unreachable = setmetatable({}, { __mode = "k" })
+local pickupFails = setmetatable({}, { __mode = "k" })
+
+local function passFilter(obj)
+    if unreachable[obj] then return false end
+    local _, rarity = Fruit.Identify(obj)
+    return Config.Rarities[rarity] == true
+end
+
+function Fruit.SetRarities(list)
+    table.clear(Config.Rarities)
+    for _, r in ipairs(list or {}) do Config.Rarities[r] = true end
+end
+
+-- ===== FRUIT DETECTION =====
+-- A spawned fruit is a Tool/Model named "... Fruit" with its own "Handle" part.
+-- NPCs (Fruit Dealer, etc.) have a Humanoid, so they are never counted as fruits.
+local function fruitHandle(obj)
+    if not (obj:IsA("Tool") or obj:IsA("Model")) then return nil end
+    if not obj.Name:find("Fruit", 1, true) then return nil end
+    if obj:FindFirstChildOfClass("Humanoid") or obj:FindFirstChild("HumanoidRootPart") then return nil end
+    local handle = obj:FindFirstChild("Handle")
+    if not (handle and handle:IsA("BasePart")) then return nil end
+    if handle.Position.Y < -50 then return nil end -- fell under the map
+    return handle
+end
+
+function Fruit.GetFruits(ignoreFilter)
+    local list = {}
+    local _, _, hrp = myParts()
+    for _, obj in ipairs(workspace:GetChildren()) do
+        local handle = fruitHandle(obj)
+        if handle and not Players:GetPlayerFromCharacter(obj) then
+            if ignoreFilter or passFilter(obj) then
+                local base, rarity = Fruit.Identify(obj)
+                list[#list + 1] = {
+                    name = base or (cleanName(obj.Name) ~= "" and cleanName(obj.Name)) or "Fruit",
+                    rarity = rarity,
+                    obj = obj,
+                    handle = handle,
+                    dist = hrp and (hrp.Position - handle.Position).Magnitude or 0,
+                }
+            end
+        end
+    end
+    table.sort(list, function(a, b) return a.dist < b.dist end)
+    return list
+end
+
+
+-- ===== MOVEMENT =====
+local function hold(on)
+    if on then
+        local _, _, hrp = myParts()
+        if not hrp then return end
+        if not float or float.Parent ~= hrp then
+            if float then float:Destroy() end
+            float = Instance.new("BodyVelocity")
+            float.MaxForce = Vector3.new(1e9, 1e9, 1e9)
+            float.Velocity = Vector3.zero
+            float.Parent = hrp
+        end
+        if not noclipConn then
+            noclipConn = RunService.Stepped:Connect(function()
+                local char = player.Character
+                if not char then return end
+                for _, p in ipairs(char:GetDescendants()) do
+                    if p:IsA("BasePart") and p.CanCollide then p.CanCollide = false end
+                end
+            end)
+        end
+    else
+        if activeTween then activeTween:Cancel() activeTween = nil end
+        if float then float:Destroy() float = nil end
+        if noclipConn then noclipConn:Disconnect() noclipConn = nil end
+    end
+end
+
+-- ===== SEAT GUARD =====
+-- While Start Fruit Pickup is on: if the character sits on any seat by accident
+-- (chairs, boats, vehicles...) it gets up right away, and sitting is blocked.
+-- Everything is restored when Start Fruit Pickup is turned off.
+local seatBlocked = nil -- humanoid whose Seated state we disabled
+local lastUnseat = 0
+local function releaseSeatGuard()
+    if seatBlocked then
+        pcall(seatBlocked.SetStateEnabled, seatBlocked, Enum.HumanoidStateType.Seated, true)
+        seatBlocked = nil
+    end
+end
+Fruit.ReleaseSeatGuard = releaseSeatGuard
+connect(RunService.Heartbeat, function()
+    if not Config.Enabled then
+        if seatBlocked then releaseSeatGuard() end
+        return
+    end
+    local _, hum = myParts()
+    if not hum then return end
+    if seatBlocked ~= hum then -- new character (respawn) or first time
+        releaseSeatGuard()
+        pcall(hum.SetStateEnabled, hum, Enum.HumanoidStateType.Seated, false)
+        seatBlocked = hum
+    end
+    local seat = hum.SeatPart
+    if seat or hum.Sit then
+        hum.Sit = false
+        if seat then
+            for _, w in ipairs(seat:GetChildren()) do
+                -- the weld that holds us to the seat (only ours, never other players')
+                local part1 = w:IsA("JointInstance") and w.Part1
+                if part1 and part1:IsDescendantOf(hum.Parent) then
+                    pcall(function() w:Destroy() end)
+                end
+            end
+        end
+        pcall(hum.ChangeState, hum, Enum.HumanoidStateType.Jumping)
+        if os.clock() - lastUnseat > 3 then
+            lastUnseat = os.clock()
+            setStatus("Got up from a seat")
+            if Fruit.OnUnseat then pcall(Fruit.OnUnseat) end
+        end
+    end
+end)
+
+-- ===== PORTAL C TRAVEL =====
+-- Uses the Portal fruit's C move ("Gateway" window with the islands of the current sea)
+-- to jump close to far away fruits instead of flying.
+-- It never reads the button texts, so it works in any language: every Gateway tile is
+-- identified by its picture + instance name, and the script LEARNS where each tile takes
+-- you the first time it is used (saved in UFCHub/portal_points.json, per sea).
+local VirtualInputManager = game:GetService("VirtualInputManager")
+local GuiService = game:GetService("GuiService")
+local PORTAL_FILE = "UFCHub/portal_points.json"
+local Portal = { MinDist = 1500, Cooldown = 6, Last = -math.huge, Fails = 0, Broken = false, Active = false, Learning = false, NoGain = nil }
+local portalPoints = readJson(PORTAL_FILE) or {}
+-- every sea runs on two place ids (same pairs RJR uses): spots are saved per SEA
+local SEA_OF_PLACE = {
+    ["2753915549"] = "Sea1", ["85211729168715"] = "Sea1",
+    ["4442272183"] = "Sea2", ["79091703265657"] = "Sea2",
+    ["7449423635"] = "Sea3", ["100117331123089"] = "Sea3",
+}
+local SEA_KEY = SEA_OF_PLACE[tostring(game.PlaceId)] or tostring(game.PlaceId)
+for place, sea in pairs(SEA_OF_PLACE) do -- move spots saved by older versions (per place id) into their sea
+    if type(portalPoints[place]) == "table" then
+        portalPoints[sea] = type(portalPoints[sea]) == "table" and portalPoints[sea] or {}
+        for k, v in pairs(portalPoints[place]) do
+            if portalPoints[sea][k] == nil then portalPoints[sea][k] = v end
+        end
+        portalPoints[place] = nil
+    end
+end
+portalPoints[SEA_KEY] = type(portalPoints[SEA_KEY]) == "table" and portalPoints[SEA_KEY] or {}
+local learned = portalPoints[SEA_KEY]
+-- Spots that come inside the script (tile key -> where it leaves you), so it works
+-- without "Learn Gateway Spots". Spots learned on this PC still win over these.
+local BUILTIN_PORTAL = {
+    Sea1 = {
+        ["134273867066474|Starter Island"]  = { 852, 14, 1494 },
+        ["134273867066474|Starter Marine"]  = { -2904, 58, 2300 },
+        ["134273867066474|Middle Town"]     = { -692, 42, 1599 },
+        ["134273867066474|Jungle"]          = { -1537, 55, 81 },
+        ["134273867066474|Pirate Village"]  = { -1277, 99, 4071 },
+        ["134273867066474|Desert"]          = { 1323, 155, 4464 },
+        ["134273867066474|Snow"]            = { 1408, 24, -1308 },
+        ["134273867066474|Marine Fortress"] = { -4865, 140, 4336 },
+        ["134273867066474|Sky"]             = { -4845, 927, -914 },
+        ["134273867066474|Upper Sky"]       = { -5960, 5469, 2090 },
+        ["134273867066474|Prison"]          = { 5068, 133, 739 },
+        ["134273867066474|Colosseum"]       = { -1515, 62, -3041 },
+        ["134273867066474|Volcano"]         = { -5548, 84, 8486 },
+        ["134273867066474|Underwater"]      = { 61172, 52, 1302 },
+        ["134273867066474|Fountain"]        = { 5451, 407, 4406 },
+    },
+    Sea2 = {
+        ["134273867066474|Cafe"]            = { -382, 73, 361 },
+        ["134273867066474|Mansion"]         = { -501, 336, 584 },
+        ["134273867066474|Doghouse"]        = { -1982, 125, -89 },
+        ["134273867066474|Colosseum"]       = { -1840, 44, 1629 },
+        ["134273867066474|Docks 1"]         = { -918, 8, 1811 },
+        ["134273867066474|Docks 2"]         = { -12, 39, 2702 },
+        ["134273867066474|Docks 3"]         = { -1926, -4, -2603 },
+        ["134273867066474|Docks 4"]         = { -5797, 6, -5009 },
+        ["134273867066474|Graveyard"]       = { -5712, 126, -781 },
+        ["134273867066474|Lava"]            = { -5208, 171, -5525 },
+        ["134273867066474|Lab"]             = { -5551, 224, -5912 },
+        ["134273867066474|Raid"]            = { -6495, 87, -4916 },
+        ["134273867066474|Skull"]           = { -2951, 115, -9999 },
+        ["134273867066474|Snow"]            = { 1210, 429, -4669 },
+        ["134273867066474|Dark Arena"]      = { 3948, 13, -3486 },
+        ["134273867066474|Winter Castle"]   = { 5545, 49, -6340 },
+        ["134273867066474|Remote"]          = { 4766, 8, 2916 },
+        ["134273867066474|Haunted Ship"]    = { 937, 125, 32873 },
+    },
+    Sea3 = {
+        ["134273867066474|Port"]            = { -353, 20, 5535 },
+        ["134273867066474|Hydra Town"]      = { 5297, 1005, 407 },
+        ["134273867066474|Hydra Arena"]     = { 5014, 157, -2020 },
+        ["134273867066474|Great Tree"]      = { 4332, 565, -6175 },
+        ["134273867066474|Sea Castle"]      = { -5496, 313, -2882 },
+        ["134273867066474|Haunted Castle"]  = { -9527, 142, 5520 },
+        ["134273867066474|Tiki Outpost"]    = { -16457, 530, 436 },
+        ["134273867066474|Turtle Entrance"] = { -10157, 331, -8300 },
+        ["134273867066474|Turtle Mansion"]  = { -12557, 332, -7810 },
+        ["134273867066474|Turtle Center"]   = { -12009, 332, -9180 },
+        ["134273867066474|Turtle Mountain"] = { -12874, 844, -10720 },
+        ["134273867066474|Peanut Land"]     = { -2048, 9, -9961 },
+        ["134273867066474|Ice Cream Land"]  = { -910, 56, -10844 },
+        ["134273867066474|Cake Land"]       = { -2083, 70, -12125 },
+        ["134273867066474|Chocolate Land"]  = { 368, 126, -12734 },
+    },
+}
+local builtin = BUILTIN_PORTAL[SEA_KEY] or {}
+
+local function portalTool()
+    for _, container in ipairs({ player.Character, player:FindFirstChildOfClass("Backpack") }) do
+        for _, item in ipairs(container and container:GetChildren() or {}) do
+            if item:IsA("Tool") and item.Name:find("Portal", 1, true) then return item end
+        end
+    end
+end
+Fruit.HasPortal = function() return portalTool() ~= nil end
+Fruit.PortalLearned = function()
+    local n, seen = 0, {}
+    for k in pairs(learned) do n = n + 1 seen[k] = true end
+    for k in pairs(builtin) do if not seen[k] then n = n + 1 end end
+    return n
+end
+
+local function isShown(gui)
+    local obj = gui
+    while obj and obj:IsA("GuiObject") do
+        if not obj.Visible then return false end
+        obj = obj.Parent
+    end
+    return not (obj and obj:IsA("ScreenGui") and not obj.Enabled)
+end
+
+-- island tiles: big buttons (the close X is small)
+local function tilesOf(container)
+    local tiles = {}
+    for _, d in ipairs(container:GetDescendants()) do
+        if d:IsA("GuiButton") and d.AbsoluteSize.X >= 40 and d.AbsoluteSize.Y >= 40 and isShown(d) then
+            tiles[#tiles + 1] = d
+        end
+    end
+    return tiles
+end
+
+-- every visible container with 8+ tiles, so we can spot the one that appears after pressing C
+local function tileContainers()
+    local found = {}
+    local pg = player:FindFirstChildOfClass("PlayerGui")
+    for _, d in ipairs(pg and pg:GetDescendants() or {}) do
+        if (d:IsA("ScrollingFrame") or d:IsA("Frame")) and isShown(d) then
+            local n = #tilesOf(d)
+            if n >= 8 then found[d] = n end
+        end
+    end
+    return found
+end
+
+-- language independent id of a tile: picture + instance name (+ order if still repeated)
+local function tileKey(btn)
+    local img = btn:IsA("ImageButton") and btn.Image or ""
+    if img == "" then
+        for _, d in ipairs(btn:GetDescendants()) do
+            if (d:IsA("ImageLabel") or d:IsA("ImageButton")) and d.Image ~= "" then img = d.Image break end
+        end
+    end
+    return (tostring(img):match("%d+") or "noimg") .. "|" .. btn.Name
+end
+
+local function click(btn)
+    local fired = false
+    if getconnections then
+        for _, signal in ipairs({ btn.MouseButton1Click, btn.Activated, btn.MouseButton1Down }) do
+            local ok, list = pcall(getconnections, signal)
+            for _, c in ipairs(ok and list or {}) do
+                if pcall(function() if c.Fire then c:Fire() else c.Function() end end) then fired = true end
+            end
+            if fired then return true end
+        end
+    end
+    if firesignal and pcall(firesignal, btn.MouseButton1Click) then return true end
+    -- last resort: a real mouse click on the tile
+    local inset = GuiService:GetGuiInset()
+    local pos = btn.AbsolutePosition + btn.AbsoluteSize / 2 + inset
+    pcall(function()
+        VirtualInputManager:SendMouseButtonEvent(pos.X, pos.Y, 0, true, game, 0)
+        task.wait(0.05)
+        VirtualInputManager:SendMouseButtonEvent(pos.X, pos.Y, 0, false, game, 0)
+    end)
+    return true
+end
+
+local function pressC()
+    pcall(function()
+        VirtualInputManager:SendKeyEvent(true, Enum.KeyCode.C, false, game)
+        task.wait(0.08)
+        VirtualInputManager:SendKeyEvent(false, Enum.KeyCode.C, false, game)
+    end)
+end
+
+local function closeGateway(container)
+    if not (container and isShown(container)) then return end
+    -- the X button is the small button of the same window
+    local window = container.Parent
+    for _ = 1, 3 do
+        if window and window.Parent and window.Parent:IsA("GuiObject") then window = window.Parent end
+    end
+    for _, d in ipairs((window or container):GetDescendants()) do
+        if d:IsA("GuiButton") and d.AbsoluteSize.X < 60 and isShown(d) and not d:IsDescendantOf(container) then
+            click(d)
+            task.wait(0.3)
+            if not isShown(container) then return end
+        end
+    end
+    if isShown(container) then pressC() end
+end
+
+-- presses C and returns the Gateway tile container (or nil)
+local function openGateway()
+    local before = tileContainers()
+    pressC()
+    local deadline = os.clock() + 3
+    repeat
+        task.wait(0.1)
+        for frame, n in pairs(tileContainers()) do
+            if not before[frame] or before[frame] ~= n then return frame end
+        end
+    until os.clock() > deadline
+end
+
+-- ===== WHERE EACH GATEWAY TILE GOES =====
+-- 1) learned: the real spot where that tile left us (always right)
+-- 2) estimated: the island of the map whose internal name matches the tile.
+--    Instance names and the source Text are in English in every language,
+--    so this never depends on the translated text you see on screen.
+local GENERIC = { island = true, land = true, town = true, the = true, of = true, ["and"] = true, isle = true, area = true }
+local function tokens(s)
+    local out = {}
+    local spaced = (tostring(s or ""):gsub("(%l)(%u)", "%1 %2")) -- "HydraTown" -> "Hydra Town"
+    for w in spaced:lower():gmatch("%a+") do
+        if #w >= 3 and not GENERIC[w] then out[w] = true end
+    end
+    return out
+end
+local anchorsCache, anchorsAt
+local function worldAnchors()
+    if anchorsCache and os.clock() - anchorsAt < 60 then return anchorsCache end
+    local list = {}
+    local function add(name, pos)
+        local t = tokens(name)
+        if next(t) and pos then list[#list + 1] = { tokens = t, pos = pos } end
+    end
+    local origin = workspace:FindFirstChild("_WorldOrigin")
+    local locations = origin and origin:FindFirstChild("Locations")
+    for _, loc in ipairs(locations and locations:GetChildren() or {}) do
+        if loc:IsA("BasePart") then add(loc.Name, loc.Position) end
+    end
+    local map = workspace:FindFirstChild("Map")
+    for _, island in ipairs(map and map:GetChildren() or {}) do
+        local ok, pivot = pcall(function() return island:GetPivot().Position end)
+        if ok and pivot and pivot.Magnitude > 50 then add(island.Name, pivot) end
+    end
+    anchorsCache, anchorsAt = list, os.clock()
+    return list
+end
+local function estimateTile(btn)
+    local t = tokens(btn.Name)
+    for _, d in ipairs(btn:GetDescendants()) do
+        if d:IsA("TextLabel") then for w in pairs(tokens(d.Text)) do t[w] = true end end
+    end
+    if not next(t) then return nil end
+    local best, bestScore, tie = nil, 0, false
+    for _, a in ipairs(worldAnchors()) do
+        local score = 0
+        for w in pairs(t) do if a.tokens[w] then score = score + 1 end end
+        if score > bestScore then best, bestScore, tie = a, score, false
+        elseif score == bestScore and score > 0 and best and (best.pos - a.pos).Magnitude > 600 then tie = true end
+    end
+    if best and not tie then return best.pos end
+end
+
+local function waitTeleport(from)
+    local deadline = os.clock() + 5
+    repeat
+        task.wait(0.1)
+        local _, _, hrp = myParts()
+        if hrp and (hrp.Position - from).Magnitude > 300 then
+            task.wait(0.4) -- let it settle
+            local _, _, now = myParts()
+            return now and now.Position
+        end
+    until os.clock() > deadline
+end
+
+-- tiles of the open Gateway, each with a unique language independent key
+local function gatewayTiles(container)
+    local tiles, seen, keyed = tilesOf(container), {}, {}
+    table.sort(tiles, function(a, b)
+        if math.abs(a.AbsolutePosition.Y - b.AbsolutePosition.Y) > 5 then return a.AbsolutePosition.Y < b.AbsolutePosition.Y end
+        return a.AbsolutePosition.X < b.AbsolutePosition.X
+    end)
+    for _, btn in ipairs(tiles) do
+        local key = tileKey(btn)
+        seen[key] = (seen[key] or 0) + 1
+        if seen[key] > 1 then key = key .. "#" .. seen[key] end
+        keyed[#keyed + 1] = { btn = btn, key = key }
+    end
+    return keyed
+end
+
+-- where a tile goes: learned spot first, else the estimate from the map
+local function tilePos(k)
+    local p = learned[k.key]
+    if type(p) == "table" and p.x then return Vector3.new(p.x, p.y, p.z), true end
+    p = builtin[k.key] -- comes inside the script
+    if type(p) == "table" and p[1] then return Vector3.new(p[1], p[2], p[3]), true end
+    return estimateTile(k.btn), false
+end
+
+-- equips Portal and opens the Gateway. While the C move is recharging it keeps
+-- waiting (standing still) and pressing C every 2s, up to maxWait seconds.
+-- abort() -> true cancels the wait (fruit gone, pickup turned off, died...).
+local function prepareGateway(maxWait, abort)
+    local deadline = os.clock() + (maxWait or 0)
+    hold(false)
+    repeat
+        if abort and abort() then return nil end
+        local char, hum = myParts()
+        local tool = portalTool()
+        if not (char and tool) then return nil end
+        if tool.Parent ~= char then
+            hum:EquipTool(tool)
+            local t = os.clock()
+            while tool.Parent ~= char and os.clock() - t < 1.5 do task.wait() end
+            if tool.Parent ~= char then return nil end
+            task.wait(0.2)
+        end
+        local container = openGateway()
+        if container then return container end
+        if os.clock() < deadline then task.wait(2) end
+    until os.clock() >= deadline
+end
+
+-- clicks a tile, waits for the teleport and saves where it took us
+local function useTile(container, k)
+    local _, _, me = myParts()
+    if not me then return nil end
+    local from = me.Position
+    click(k.btn)
+    local landed = waitTeleport(from)
+    if not landed and isShown(container) then
+        -- the click didn't register: real mouse click on the tile
+        local inset = GuiService:GetGuiInset()
+        local pos = k.btn.AbsolutePosition + k.btn.AbsoluteSize / 2 + inset
+        VirtualInputManager:SendMouseButtonEvent(pos.X, pos.Y, 0, true, game, 0)
+        task.wait(0.05)
+        VirtualInputManager:SendMouseButtonEvent(pos.X, pos.Y, 0, false, game, 0)
+        landed = waitTeleport(from)
+    end
+    if landed then
+        learned[k.key] = { x = math.floor(landed.X), y = math.floor(landed.Y), z = math.floor(landed.Z) }
+        writeJson(PORTAL_FILE, portalPoints)
+    end
+    return landed
+end
+
+-- Goes to the Gateway spot closest to the fruit. If the fruit's island is not in
+-- the Gateway, that is simply the nearest island that IS in it. It only uses the
+-- portal when that spot is at least 800 studs closer to the fruit than we are now.
+-- Returns "used" if it teleported us, or nil.
+-- If C is still recharging from the previous fruit, it WAITS for it (up to 60s)
+-- instead of flying. abort() cancels the wait.
+local function portalTravel(goal, abort)
+    if Portal.Broken or Portal.Active or Portal.Learning then return nil end
+    if Portal.NoGain and (Portal.NoGain - goal).Magnitude < 50 then return nil end -- already checked for this fruit
+    if not (myParts() and portalTool()) then return nil end
+    Portal.Active = true
+    local result
+    local ok, err = pcall(function()
+        setStatus("Portal C: opening the Gateway (waits if C is recharging)...")
+        -- before the Gateway ever opened, don't wait long: it may be broken, not recharging
+        local container = prepareGateway(Portal.Opened and 60 or 6, abort)
+        if not container then
+            if not (abort and abort()) then
+                Portal.Fails = Portal.Fails + 1
+                if Portal.Fails >= 2 then Portal.Broken = true end
+            end
+            return
+        end
+        Portal.Opened = true
+        Portal.Fails = 0
+
+        local _, _, me = myParts()
+        local myDist = (me.Position - goal).Magnitude
+        local best, bestDist = nil, myDist - 800
+        for _, k in ipairs(gatewayTiles(container)) do
+            local pos = tilePos(k)
+            if pos then
+                local d = (pos - goal).Magnitude
+                if d < bestDist then best, bestDist = k, d end
+            end
+        end
+        if not best then
+            Portal.NoGain = goal -- no spot helps for this fruit: fly
+            closeGateway(container)
+            return
+        end
+        if useTile(container, best) then result = "used" end
+        closeGateway(container)
+    end)
+    if not ok then warn("[UFC Hub] Portal C travel: " .. tostring(err)) end
+    Portal.Active = false
+    if Portal.Broken and Fruit.OnPortal then pcall(Fruit.OnPortal, "broken") end
+    if result and Fruit.OnPortal then pcall(Fruit.OnPortal, result) end
+    return result
+end
+
+-- Visits every Gateway tile once and saves where each one goes (exact spots).
+-- onProgress(known, total, done)
+function Fruit.LearnPortal(onProgress)
+    if Portal.Learning or Portal.Active then return false, "Already running" end
+    if Config.Enabled then return false, "Turn off Start Fruit Pickup first" end
+    if not portalTool() then return false, "You don't have the Portal fruit" end
+    Portal.Learning = true
+    local misses = 0
+    while Portal.Learning and misses < 3 do
+        local container = prepareGateway(30)
+        if not container then misses = misses + 1 else
+            local tiles, target, known = gatewayTiles(container), nil, 0
+            for _, k in ipairs(tiles) do
+                if select(2, tilePos(k)) then known = known + 1 elseif not target then target = k end
+            end
+            if onProgress then pcall(onProgress, known, #tiles, target == nil) end
+            if not target then closeGateway(container) break end
+            if useTile(container, target) then misses = 0 else misses = misses + 1 end
+            closeGateway(container)
+            task.wait(1)
+        end
+    end
+    local stopped = not Portal.Learning
+    Portal.Learning = false
+    return misses < 3 or stopped
+end
+function Fruit.StopLearnPortal() Portal.Learning = false end
+
+-- every saved spot of every sea, as text to copy and send
+function Fruit.PortalExport()
+    local ok, json = pcall(HttpService.JSONEncode, HttpService, portalPoints)
+    return ("UFC Hub gateway | sea: %s | place: %d\n%s"):format(SEA_KEY, game.PlaceId, ok and json or "{}")
+end
+
+-- defined with the speed accessory code below (used to pick the tween speed)
+local wearingSpeedAccessory
+
+-- Moves to the fruit handle; returns true if it arrived
+local function moveTo(handle, isGone)
+    local _, _, hrp = myParts()
+    if not hrp then return false end
+    if Config.PortalTravel and (hrp.Position - handle.Position).Magnitude > Portal.MinDist then
+        portalTravel(handle.Position, function()
+            return not Config.Enabled or isGone() or not myParts()
+        end)
+        _, _, hrp = myParts()
+        if not hrp or isGone() or not Config.Enabled then return false end
+    end
+    hold(true)
+    local target = handle.CFrame
+    if Config.Move == "Teleport" then
+        hrp.CFrame = target
+        return true
+    end
+    -- 200 studs/s normally, 300 with a +80% speed accessory on.
+    -- Checked every 0.5s while flying: if you change accessory mid-trip,
+    -- the trip restarts from where you are with the new speed.
+    local function currentSpeed()
+        local acc = wearingSpeedAccessory and wearingSpeedAccessory()
+        local speed = acc and Config.TweenSpeedAccessory or Config.TweenSpeed
+        if speed ~= Fruit.LastSpeed then -- tell the UI when the flight speed changes
+            Fruit.LastSpeed = speed
+            if Fruit.OnSpeed then pcall(Fruit.OnSpeed, speed, acc) end
+        end
+        return speed
+    end
+    local done, cancelled = false, false
+    while not done and not cancelled do
+        local _, _, root = myParts()
+        if not root then break end
+        local speed = currentSpeed()
+        local dist = (root.Position - target.Position).Magnitude
+        local tween = TweenService:Create(root, TweenInfo.new(math.max(dist / math.max(speed, 50), 0.05), Enum.EasingStyle.Linear), { CFrame = target })
+        activeTween = tween
+        local finished = false
+        local c = tween.Completed:Connect(function(state)
+            if state == Enum.PlaybackState.Completed then done = true end
+            finished = true
+        end)
+        tween:Play()
+        local nextCheck = os.clock() + 0.5
+        while not finished do
+            if not Config.Enabled or not myParts() or isGone() then
+                cancelled = true
+                tween:Cancel()
+                break
+            end
+            if os.clock() >= nextCheck then
+                nextCheck = os.clock() + 0.5
+                if currentSpeed() ~= speed then
+                    tween:Cancel() -- accessory changed: restart with the new speed
+                    break
+                end
+            end
+            task.wait()
+        end
+        c:Disconnect()
+    end
+    activeTween = nil
+    return done
+end
+
+-- ===== PICK UP AND STORE =====
+local function pickup(fruit)
+    local obj, handle = fruit.obj, fruit.handle
+    local function gone() return obj.Parent ~= workspace end
+    if gone() then return true end
+    -- only grab it if we really got there: if Start Fruit Pickup was turned off
+    -- (or the trip was cut) we stay where we are, no snap to the fruit
+    if not moveTo(handle, gone) then return gone() end
+    if not Config.Enabled then return false end
+    local _, _, hrp = myParts()
+    if not hrp then return false end
+    local deadline = os.clock() + 3
+    while not gone() and os.clock() < deadline do
+        if not Config.Enabled then return false end -- turned off while grabbing: stop right here
+        hrp.CFrame = handle.CFrame
+        if firetouchinterest then
+            pcall(firetouchinterest, hrp, handle, 0)
+            pcall(firetouchinterest, hrp, handle, 1)
+        end
+        task.wait(0.1)
+    end
+    return gone()
+end
+
+local function storeId(tool)
+    local orig = tool:GetAttribute("OriginalName")
+    if type(orig) == "string" and orig ~= "" then return orig end
+    local base = cleanName(tool.Name)
+    return base .. "-" .. base
+end
+
+-- fruits that failed to store 3 times are skipped (storage full for that fruit, etc.)
+local storeFails, storeBlacklist, storing = {}, {}, false
+function Fruit.StoreAll()
+    local remote = commF()
+    if not remote or storing then return 0 end
+    storing = true
+    local stored = 0
+    local containers = { player:FindFirstChildOfClass("Backpack"), player.Character }
+    for _, container in ipairs(containers) do
+        for _, tool in ipairs(container and container:GetChildren() or {}) do
+            local key = tool:IsA("Tool") and tool.Name:find("Fruit") and storeId(tool)
+            if key and not storeBlacklist[key] then
+                local home = tool.Parent
+                pcall(remote.InvokeServer, remote, "StoreFruit", key, tool)
+                task.wait(0.2)
+                if tool.Parent == home then
+                    storeFails[key] = (storeFails[key] or 0) + 1
+                    if storeFails[key] >= 3 then storeBlacklist[key] = true end
+                else
+                    storeFails[key] = nil
+                    stored = stored + 1
+                end
+            end
+        end
+    end
+    storing = false
+    return stored
+end
+
+-- ===== BACKGROUND LOOPS (ESP, auto store, auto gacha) =====
+local alive = true
+local ESP_NAME = "UFCHub_ESP"
+
+function Fruit.ClearESP()
+    for _, obj in ipairs(workspace:GetDescendants()) do
+        if obj.Name == ESP_NAME and obj:IsA("BillboardGui") then obj:Destroy() end
+    end
+end
+
+local espBills = {} -- billboard -> true
+local function updateESP()
+    local _, _, hrp = myParts()
+    local fruits = Fruit.GetFruits(true)
+    -- remove labels that are no longer on a fruit (and any left on NPCs by older versions)
+    local valid = {}
+    for _, f in ipairs(fruits) do valid[f.handle] = true end
+    for bill in pairs(espBills) do
+        if not (bill.Parent and valid[bill.Parent]) then pcall(function() bill:Destroy() end) espBills[bill] = nil end
+    end
+    for _, f in ipairs(fruits) do
+        local bill = f.handle:FindFirstChild(ESP_NAME)
+        if not bill then
+            bill = Instance.new("BillboardGui")
+            bill.Name = ESP_NAME
+            bill.Size = UDim2.fromOffset(200, 34)
+            bill.StudsOffset = Vector3.new(0, 2.5, 0)
+            bill.AlwaysOnTop = true
+            bill.MaxDistance = math.huge
+            bill.LightInfluence = 0
+            bill.Adornee = f.handle
+            local label = Instance.new("TextLabel")
+            label.Name = "Label"
+            label.BackgroundTransparency = 1
+            label.Size = UDim2.fromScale(1, 1)
+            label.Font = Enum.Font.GothamBold
+            label.TextSize = 13
+            label.RichText = true
+            label.TextStrokeTransparency = 0
+            label.TextColor3 = Color3.new(1, 1, 1)
+            label.Parent = bill
+            bill.Parent = f.handle
+            espBills[bill] = true
+        end
+        local dist = hrp and math.floor((hrp.Position - f.handle.Position).Magnitude) or 0
+        bill.Label.Text = ("<font color='%s'>%s</font> <font color='rgb(255,220,40)'>[%dm]</font>")
+            :format(Fruit.RarityColor[f.rarity] or "rgb(255,255,255)", f.name .. " (" .. f.rarity .. ")", dist)
+    end
+end
+
+function Fruit.SetESP(on)
+    Config.ESP = on and true or false
+    if not Config.ESP then Fruit.ClearESP() end
+end
+
+local function gachaRemote()
+    local modules = ReplicatedStorage:FindFirstChild("Modules")
+    local net = modules and modules:FindFirstChild("Net")
+    return net and net:FindFirstChild("RF/GachaNetworkRF")
+end
+
+function Fruit.RollGacha()
+    local remote = gachaRemote()
+    if not remote then return false, "Gacha remote not found" end
+    local ok, res = pcall(remote.InvokeServer, remote, { Context = "Purchase", BoxName = "ZiolesGacha" })
+    return ok, res
+end
+
+task.spawn(function() -- ESP
+    pcall(Fruit.ClearESP) -- once: removes labels left by older versions (e.g. on NPCs)
+    while alive do
+        if Config.ESP then pcall(updateESP) end
+        task.wait(0.5)
+    end
+end)
+task.spawn(function() -- auto store fruits from the backpack
+    while alive do
+        if Config.AutoStore and not Config.Enabled then pcall(Fruit.StoreAll) end
+        task.wait(1)
+    end
+end)
+task.spawn(function() -- auto gacha every 10 minutes
+    local lastRoll = -math.huge
+    while alive do
+        if Config.AutoGacha and os.clock() - lastRoll >= 600 and myParts() then
+            lastRoll = os.clock()
+            local ok, res = Fruit.RollGacha()
+            if Fruit.OnGacha then pcall(Fruit.OnGacha, ok, res) end
+        end
+        task.wait(1)
+    end
+end)
+
+-- ===== SERVER HOP =====
+-- Roblox blocks client teleports in Blox Fruits (error 773 "restricted place"),
+-- so we use the game's own server browser remote, which teleports server-side.
+local function serverBrowser()
+    local remote = ReplicatedStorage:FindFirstChild("__ServerBrowser")
+    return remote and remote:IsA("RemoteFunction") and remote or nil
+end
+
+-- Hop regions: empty set = Random (any region). Region names are the ones the
+-- Server Browser shows, e.g. "United States, Texas".
+Config.Regions = {}
+Fruit.KnownRegions = {} -- every region seen in the Server Browser (set)
+function Fruit.SetRegions(list)
+    local set, random = {}, false
+    for _, r in ipairs(type(list) == "table" and list or {}) do
+        r = tostring(r)
+        if r == "Random" then random = true else set[r] = true end
+    end
+    Config.Regions = random and {} or set
+end
+local function regionAllowed(region)
+    if next(Config.Regions) == nil then return true end -- Random
+    return Config.Regions[region] == true
+end
+
+-- Servers from Blox Fruits' own browser: list of { id, playing, region }
+-- Asks pages 1-100 at the same time (empty pages don't stop the search).
+local function browserServers(timeout)
+    local remote = serverBrowser()
+    if not remote then return {} end
+    local servers, regions, pending = {}, {}, 0
+    for page = 1, 100 do
+        pending = pending + 1
+        task.delay(page * 0.02, function()
+            local ok, data
+            for _ = 1, 3 do
+                ok, data = pcall(remote.InvokeServer, remote, page)
+                if ok then break end
+                task.wait(0.5)
+            end
+            if ok and type(data) == "table" then
+                for id, info in pairs(data) do
+                    if type(info) == "table" then
+                        local region = tostring(info.Region or "")
+                        servers[tostring(id)] = tonumber(info.Count) or 0
+                        regions[tostring(id)] = region
+                        if region ~= "" then Fruit.KnownRegions[region] = true end
+                    end
+                end
+            end
+            pending = pending - 1
+        end)
+    end
+    local deadline = os.clock() + (timeout or 20)
+    while pending > 0 and os.clock() < deadline do task.wait(0.1) end
+    local list = {}
+    for id, count in pairs(servers) do list[#list + 1] = { id = id, playing = count, region = regions[id] } end
+    return list
+end
+
+-- Scans the Server Browser and returns every region it has, sorted
+function Fruit.ScanRegions()
+    browserServers(20)
+    local names = {}
+    for r in pairs(Fruit.KnownRegions) do names[#names + 1] = r end
+    table.sort(names)
+    return names
+end
+
+local teleportStarted, teleportFailed = false, false
+connect(player.OnTeleport, function(state)
+    if state == Enum.TeleportState.Started or state == Enum.TeleportState.InProgress then
+        teleportStarted = true
+    elseif state == Enum.TeleportState.Failed then
+        teleportFailed = true
+        pcall(function() game:GetService("GuiService"):ClearError() end)
+    end
+end)
+
+-- Joins ONLY through the game's own Server Browser (same as pressing "Join" in it)
+local function joinServer(id)
+    teleportStarted, teleportFailed = false, false
+    local remote = serverBrowser()
+    if not remote then return false end
+    task.spawn(pcall, remote.InvokeServer, remote, "teleport", id)
+    local deadline = os.clock() + 5
+    while not teleportStarted and not teleportFailed and os.clock() < deadline do task.wait(0.1) end
+    return teleportStarted
+end
+
+-- ===== SPEED ACCESSORY (+80% movement speed) =====
+-- Accessories that give +80% movement speed (Third Sea). Any one of them is fine.
+-- Exact in-game names (from the item cards), +80% movement speed first.
+local SPEED_ACCESSORY_NAMES = {
+    "Hunter Cape (Black)", "Hunter Cape (Red)", "Hunter Cape (Green)",
+    "Bandanna (Black)", "Bandanna (Red)", "Bandanna (Green)",
+    "Dojo Belt (Black)",
+    "Pilot Helmet", -- +130%, last fallback
+}
+Fruit.SpeedAccessoryNames = SPEED_ACCESSORY_NAMES
+local SPEED_ACCESSORIES = {
+    "hunter cape", "bandanna", "bandana", "dojo belt (black)", "pilot helmet",
+}
+local function lower(v) return tostring(v or ""):lower() end
+
+-- deep search: any string inside the item that mentions movement speed 80
+local function mentionsSpeed80(t, depth)
+    if depth > 3 then return false end
+    for k, v in pairs(t) do
+        if type(v) == "table" then
+            if mentionsSpeed80(v, depth + 1) then return true end
+        else
+            local s = lower(k) .. " " .. lower(v)
+            if (s:find("movement") or s:find("speed")) and s:find("80") then return true end
+        end
+    end
+    return false
+end
+
+local function isSpeedAccessory(item)
+    local name = lower(item.Name)
+    if name:find("belt") and not name:find("black") then return false end -- only the black belt has 80%
+    for _, key in ipairs(SPEED_ACCESSORIES) do
+        if name:find(key, 1, true) then return true end
+    end
+    return mentionsSpeed80(item, 0)
+end
+
+local INVENTORY_COMMANDS = { "getInventory", "getInventoryWeapons", "GetInventory", "getInventoryAccessories" }
+local function inventory()
+    local remote = commF()
+    if not remote then return {}, "CommF_ remote not found" end
+    local errors = {}
+    for _, cmd in ipairs(INVENTORY_COMMANDS) do
+        local ok, inv = pcall(remote.InvokeServer, remote, cmd)
+        if ok and type(inv) == "table" and next(inv) ~= nil then return inv end
+        errors[#errors + 1] = cmd .. "=" .. (ok and typeof(inv) or tostring(inv))
+    end
+    return {}, table.concat(errors, ", ")
+end
+
+local function isWear(item)
+    local kind = lower(item.Type)
+    return kind == "" or kind:find("wear") or kind:find("accessor") ~= nil
+end
+
+-- Every accessory the player owns (names), for the UI dropdown
+function Fruit.GetAccessories()
+    local names = {}
+    for _, item in pairs(inventory()) do
+        if type(item) == "table" and item.Name and isWear(item) then names[#names + 1] = tostring(item.Name) end
+    end
+    table.sort(names)
+    return names
+end
+
+-- Raw inventory dump for the diagnostic button
+function Fruit.InventoryReport()
+    local inv, err = inventory()
+    local lines, types = {}, {}
+    for _, item in pairs(inv) do
+        if type(item) == "table" then
+            types[lower(item.Type)] = (types[lower(item.Type)] or 0) + 1
+            if isWear(item) then
+                local fields = {}
+                for k, v in pairs(item) do
+                    fields[#fields + 1] = tostring(k) .. "=" .. (type(v) == "table" and HttpService:JSONEncode(v) or tostring(v))
+                end
+                table.sort(fields)
+                lines[#lines + 1] = table.concat(fields, " | ")
+            end
+        end
+    end
+    local typeList = {}
+    for t, n in pairs(types) do typeList[#typeList + 1] = (t == "" and "?" or t) .. ":" .. n end
+    return ("UFC Hub inventory | error: %s | types: %s | accessories: %d\n%s"):format(
+        tostring(err or "none"), table.concat(typeList, ", "), #lines, table.concat(lines, "\n"))
+end
+
+-- Accessories currently on the character (Accessory instances)
+local function wornSet()
+    local set, char = {}, player.Character
+    for _, c in ipairs(char and char:GetChildren() or {}) do
+        if c:IsA("Accessory") then set[c] = lower(c.Name) end
+    end
+    return set
+end
+-- "Hunter Cape (Black)", "HunterCape", "hunter_cape" -> "huntercapeblack" / "huntercape"
+local function squash(s) return (lower(s):gsub("[^%w]", "")) end
+local SPEED_KEYS = { "huntercape", "bandanna", "bandana", "dojobelt", "pilothelmet" }
+local function speedKeyOf(text)
+    local s = squash(text)
+    if s == "" then return nil end
+    for _, key in ipairs(SPEED_KEYS) do
+        if s:find(key, 1, true) then
+            if key == "dojobelt" and not s:find("black", 1, true) then return nil end -- only the black belt is +80%
+            return text
+        end
+    end
+end
+
+-- StringValues in the player's data folders whose name mentions "access" (skips GUIs/scripts, they are huge)
+local SKIP_PLAYER = { PlayerGui = true, PlayerScripts = true, Backpack = true, StarterGear = true }
+local function accessoryValues()
+    local list = {}
+    for _, child in ipairs(player:GetChildren()) do
+        if not SKIP_PLAYER[child.ClassName] and not SKIP_PLAYER[child.Name] then
+            for _, d in ipairs(child:GetDescendants()) do
+                if d:IsA("StringValue") and lower(d.Name):find("access", 1, true) then list[#list + 1] = d end
+            end
+            if child:IsA("StringValue") and lower(child.Name):find("access", 1, true) then list[#list + 1] = child end
+        end
+    end
+    return list
+end
+
+-- Is a +80% speed accessory on right now? Returns its name or nil.
+-- Looks at everything the game could use for it, by any naming style:
+--  1) accessories / models worn by the character (name and text attributes)
+--  2) values stored in the player (the game's data of the equipped accessory)
+wearingSpeedAccessory = function()
+    local char = player.Character
+    for _, c in ipairs(char and char:GetChildren() or {}) do
+        if c:IsA("Accessory") or (c:IsA("Model") and not c:FindFirstChildOfClass("Humanoid")) then
+            local hit = speedKeyOf(c.Name)
+            if hit then return hit end
+            for _, v in pairs(c:GetAttributes()) do
+                if type(v) == "string" then
+                    hit = speedKeyOf(v)
+                    if hit then return hit end
+                end
+            end
+        end
+    end
+    for _, d in ipairs(accessoryValues()) do
+        local hit = speedKeyOf(d.Value)
+        if hit then return hit end
+    end
+end
+
+-- what the character is wearing, for the diagnostic report
+function Fruit.WornReport()
+    local parts = {}
+    local char = player.Character
+    for _, c in ipairs(char and char:GetChildren() or {}) do
+        if c:IsA("Accessory") or (c:IsA("Model") and not c:FindFirstChildOfClass("Humanoid")) then
+            local attrs = {}
+            for k, v in pairs(c:GetAttributes()) do attrs[#attrs + 1] = k .. "=" .. tostring(v) end
+            parts[#parts + 1] = ("%s [%s]%s"):format(c.Name, c.ClassName, #attrs > 0 and (" {" .. table.concat(attrs, ", ") .. "}") or "")
+        end
+    end
+    for _, d in ipairs(accessoryValues()) do
+        parts[#parts + 1] = ("%s = %s [value]"):format(d:GetFullName(), d.Value)
+    end
+    return ("Worn: %s\nSpeed accessory detected: %s"):format(
+        #parts > 0 and table.concat(parts, " | ") or "nothing", tostring(wearingSpeedAccessory() or "no"))
+end
+
+-- Waits up to 1.5s for the character's accessories to change
+local function accessoriesChanged(before)
+    local deadline = os.clock() + 1.5
+    repeat
+        task.wait(0.1)
+        local after = wornSet()
+        for inst in pairs(after) do
+            if not before[inst] then return true end -- a new accessory appeared
+        end
+        for inst in pairs(before) do
+            if not after[inst] then return true end -- the old one was replaced
+        end
+    until os.clock() > deadline
+    return false
+end
+
+-- Tries every known way to equip an item and checks it really changed.
+-- `item` can be a name or an inventory entry ({ Name, NetworkedUID, ... }).
+local function tryLoad(remote, item)
+    local name = type(item) == "table" and item.Name or item
+    local uid = type(item) == "table" and item.NetworkedUID or nil
+    local attempts = { { "LoadItem", name } }
+    if uid then
+        attempts[#attempts + 1] = { "LoadItem", name, uid }
+        attempts[#attempts + 1] = { "LoadItem", uid }
+    end
+    for _, args in ipairs(attempts) do
+        local before = wornSet()
+        local ok, res = pcall(remote.InvokeServer, remote, table.unpack(args))
+        if ok and res ~= false and accessoriesChanged(before) then return true end
+    end
+    return false
+end
+
+-- inventory entry by exact name (to get its NetworkedUID)
+local function findItem(items, name)
+    local wanted = lower(name)
+    for _, item in pairs(items) do
+        if type(item) == "table" and lower(item.Name) == wanted then return item end
+    end
+end
+
+-- Equips the chosen accessory, or any +80% speed accessory the player owns.
+-- Works even if getInventory fails: it tries the known names one by one.
+-- Returns the equipped name or nil.
+function Fruit.EquipSpeedAccessory()
+    local remote = commF()
+    if not remote then return nil end
+
+    local worn = wearingSpeedAccessory()
+    if worn and (Config.Accessory == "" or worn == lower(Config.Accessory)) then return worn end
+
+    local items = inventory()
+
+    -- 1) accessory picked in the UI
+    if Config.Accessory and Config.Accessory ~= "" then
+        if tryLoad(remote, findItem(items, Config.Accessory) or Config.Accessory) then return Config.Accessory end
+    end
+
+    -- 2) known +80% names in priority order, using the owned inventory entry
+    for _, name in ipairs(SPEED_ACCESSORY_NAMES) do
+        local item = findItem(items, name)
+        if item or next(items) == nil then -- owned, or inventory unreadable (blind try)
+            if tryLoad(remote, item or name) then return name end
+        end
+    end
+
+    -- 3) any other accessory that looks like a speed one
+    for _, item in pairs(items) do
+        if type(item) == "table" and item.Name and isWear(item) and isSpeedAccessory(item) then
+            if tryLoad(remote, item) then return item.Name end
+        end
+    end
+    return nil
+end
+
+local hopping = false
+function Fruit.Hop()
+    if hopping then return end
+    hopping = true
+    setStatus("Looking for a server...")
+    -- save state so it starts by itself in the new server
+    writeJson(STATE_FILE, { enabled = Config.Enabled, time = os.time(), job = game.JobId, move = Config.Move, speed = Config.TweenSpeed,
+        store = Config.AutoStore, hop = Config.AutoHop, delay = Config.HopDelay, rarities = Config.Rarities,
+        team = Config.Team, accessory = Config.AutoAccessory, accessoryName = Config.Accessory, portal = Config.PortalTravel })
+    local queue = queue_on_teleport or (syn and syn.queue_on_teleport) or (fluxus and fluxus.queue_on_teleport)
+    if queue and Config.QueueScript then pcall(queue, Config.QueueScript) end
+
+    local function info(text)
+        setStatus(text)
+        if Fruit.OnHopInfo then pcall(Fruit.OnHopInfo, text) end
+    end
+    local function pick(list, ignoreVisited)
+        local candidates = {}
+        for _, s in ipairs(list) do
+            if s.id ~= game.JobId and (ignoreVisited or not visited[s.id]) and s.playing < 12
+                and regionAllowed(s.region or "") then
+                candidates[#candidates + 1] = s.id
+            end
+        end
+        return candidates
+    end
+    if Fruit.OnHop then pcall(Fruit.OnHop) end
+
+    -- keeps trying until we leave this server (or Start Fruit Pickup / Hop Now is cancelled)
+    task.spawn(function()
+        local startJob = game.JobId
+        local list = {}
+        local attempt = 0
+        while game.JobId == startJob and (Config.Enabled or attempt == 0) do
+            attempt = attempt + 1
+            if #pick(list) == 0 then
+                info("Looking for servers in the Server Browser...")
+                list = browserServers(20) -- only the game's own Server Browser
+            end
+            local candidates = pick(list)
+            if #candidates == 0 then candidates = pick(list, true) end -- every server visited: allow repeats
+            if #candidates == 0 then
+                if not serverBrowser() then
+                    info("Server Browser not found, retrying in 5s...")
+                elseif #list > 0 and next(Config.Regions) ~= nil then
+                    info("No free servers in the selected regions, retrying in 5s...")
+                else
+                    info("Server Browser returned no servers, retrying in 5s...")
+                end
+                list = {} -- ask the Server Browser again next time
+                task.wait(5)
+            else
+                local id = table.remove(candidates, math.random(1, #candidates))
+                visited[id] = os.time()
+                writeJson(VISITED_FILE, visited)
+                info(("Joining server (%d found)..."):format(#candidates + 1))
+                joinServer(id)
+                local deadline = os.clock() + (teleportStarted and 15 or 1)
+                while game.JobId == startJob and os.clock() < deadline and not teleportFailed do task.wait(0.1) end
+                if teleportFailed then info("Server full or unavailable, trying another...") end
+            end
+            task.wait(1)
+        end
+        hopping = false
+    end)
+end
+
+-- ===== MAIN LOOP =====
+-- picks Marines/Pirates if we still don't have a team ("SetTeam2" is the current
+-- command, the same one RJR uses; "SetTeam" is the old one, kept as a fallback)
+local function ensureTeam()
+    if player.Team then return true end
+    local remote = ReplicatedStorage:WaitForChild("Remotes", 10)
+    remote = remote and remote:WaitForChild("CommF_", 10)
+    if not remote then return false end
+    local team = Config.Team == "Pirates" and "Pirates" or "Marines"
+    for _, cmd in ipairs({ "SetTeam2", "SetTeam" }) do
+        pcall(remote.InvokeServer, remote, cmd, team)
+        local t = os.clock()
+        while not player.Team and os.clock() - t < 1.5 do task.wait(0.1) end
+        if player.Team then return true end
+    end
+    return false
+end
+
+-- keeps trying for up to a minute (the team menu can take a while to load)
+local teamLoop = false
+function Fruit.EnsureTeam()
+    if teamLoop or player.Team then return end
+    teamLoop = true
+    task.spawn(function()
+        local t = os.clock()
+        while not player.Team and os.clock() - t < 60 do
+            if ensureTeam() then break end
+            task.wait(2)
+        end
+        teamLoop = false
+        if player.Team and Fruit.OnTeam then pcall(Fruit.OnTeam, player.Team.Name) end
+    end)
+end
+
+local serverStart = os.clock()
+
+-- counts down (notifying every second) and hops if still no fruits
+local function hopCountdown(reason)
+    local waitUntil = os.clock() + Config.HopDelay
+    local last
+    while Config.Enabled do
+        if reason ~= "time" and #Fruit.GetFruits() > 0 then return false end -- a new fruit spawned
+        local left = math.ceil(waitUntil - os.clock())
+        if left <= 0 then break end
+        if left ~= last then
+            last = left
+            setStatus(("Hopping server in %ds"):format(left))
+            if Fruit.OnHopCountdown then pcall(Fruit.OnHopCountdown, left, reason) end
+        end
+        task.wait(0.1)
+    end
+    if not Config.Enabled then return false end
+    if Fruit.OnHopCountdown then pcall(Fruit.OnHopCountdown, 0, reason) end
+    Fruit.Hop()
+    task.wait(1)
+    return true
+end
+
+local function loop()
+    running = true
+    while Config.Enabled do
+        if hopping then
+            hold(false)
+            task.wait(0.5) -- the hop keeps retrying by itself until we leave
+        elseif Config.AutoHop and os.clock() - serverStart > Config.MaxServerTime then
+            hold(false)
+            hopCountdown("time")
+        elseif not myParts() then
+            setStatus("Waiting for character...")
+            ensureTeam()
+            task.wait(1)
+        else
+            local fruits = Fruit.GetFruits()
+            if #fruits > 0 then
+                for _, f in ipairs(fruits) do
+                    if not Config.Enabled then break end
+                    setStatus(("Going to %s (%d studs) | %d left"):format(f.name, math.floor(f.dist), #fruits))
+                    if pickup(f) then
+                        pickupFails[f.obj] = nil
+                        Fruit.Collected = Fruit.Collected + 1
+                        setStatus("Picked up: " .. f.name)
+                        if Fruit.OnPicked then pcall(Fruit.OnPicked, f.name) end
+                        if Config.AutoStore then task.wait(0.3) Fruit.StoreAll() end
+                    elseif Config.Enabled and myParts() then
+                        pickupFails[f.obj] = (pickupFails[f.obj] or 0) + 1
+                        if pickupFails[f.obj] >= 3 then
+                            unreachable[f.obj] = true
+                            warn("[UFC Hub] Can't pick up this fruit, ignoring it: " .. f.name)
+                        end
+                    end
+                end
+            else
+                hold(false)
+                if Config.AutoStore then Fruit.StoreAll() end
+                if Config.AutoHop then
+                    hopCountdown("done")
+                else
+                    setStatus("No fruits, waiting...")
+                    task.wait(1)
+                end
+            end
+        end
+        task.wait(0.2)
+    end
+    hold(false)
+    running = false
+    setStatus("Off")
+end
+
+function Fruit.SetPortalTravel(on)
+    Config.PortalTravel = on and true or false
+    if Config.PortalTravel then Portal.Broken, Portal.Fails, Portal.Last, Portal.NoGain = false, 0, -math.huge, nil end -- give it a new try
+end
+
+function Fruit.SetEnabled(on)
+    Config.Enabled = on and true or false
+    if Config.Enabled and Config.AutoAccessory then
+        task.spawn(function()
+            local name = Fruit.EquipSpeedAccessory()
+            if Fruit.OnAccessory then pcall(Fruit.OnAccessory, name) end
+        end)
+    end
+    if Config.Enabled and not running then task.spawn(loop) end
+    if not Config.Enabled then
+        hold(false)
+        releaseSeatGuard() -- you can sit again
+        writeJson(STATE_FILE, { enabled = false })
+    end
+end
+
+function Fruit.Destroy()
+    Config.Enabled = false
+    alive = false
+    hold(false)
+    releaseSeatGuard()
+    pcall(Fruit.ClearESP)
+    for _, c in ipairs(conns) do c:Disconnect() end
+    table.clear(conns)
+    if genv.UFCFruit == Fruit then genv.UFCFruit = nil end
+end
+
+-- notify when a new fruit spawns
+connect(workspace.ChildAdded, function(obj)
+    task.wait(0.1)
+    if fruitHandle(obj) and passFilter(obj) then
+        local base = Fruit.Identify(obj)
+        setStatus("New fruit: " .. (base or cleanName(obj.Name)))
+        if Fruit.OnFound then pcall(Fruit.OnFound, base or cleanName(obj.Name)) end
+    end
+end)
+
+-- ===== AUTO-RESUME AFTER HOPPING =====
+do
+    local state = readJson(STATE_FILE)
+    -- only resume right after one of OUR hops (saved < 3 min ago, from another server).
+    -- Running the script by hand later never starts the farm by itself.
+    local fresh = state and state.enabled and type(state.time) == "number"
+        and os.time() - state.time < 180 and state.job ~= game.JobId
+    writeJson(STATE_FILE, { enabled = false }) -- used once
+    if fresh then
+        Config.Enabled = true -- so the UI toggle shows it ON
+        Config.Move = state.move or Config.Move
+        if state.store ~= nil then Config.AutoStore = state.store end
+        if state.hop ~= nil then Config.AutoHop = state.hop end
+        if state.portal ~= nil then Config.PortalTravel = state.portal end
+        Config.HopDelay = state.delay or Config.HopDelay
+        Config.Team = state.team or Config.Team
+        if state.accessory ~= nil then Config.AutoAccessory = state.accessory end
+        if type(state.accessoryName) == "string" then Config.Accessory = state.accessoryName end
+        if type(state.rarities) == "table" then
+            table.clear(Config.Rarities)
+            for r, v in pairs(state.rarities) do if v then Config.Rarities[r] = true end end
+        end
+        task.spawn(function()
+            ensureTeam()
+            local t = os.clock()
+            while not myParts() and os.clock() - t < 30 do task.wait(0.5) end
+            task.wait(2)
+            if Config.Enabled then Fruit.SetEnabled(true) end -- unless turned off meanwhile
+        end)
+    end
+end
+
+-- ===== TEAM ON RUN =====
+-- uses the team saved in the Config tab (settings.json) and picks it right away
+do
+    local saved = readJson("UFCHub/settings.json")
+    if type(saved) == "table" and (saved.Team == "Marines" or saved.Team == "Pirates") then Config.Team = saved.Team end
+    Fruit.EnsureTeam()
+end
+
+print("[UFC Hub] Fruit Finder loaded | fruits in server: " .. #Fruit.GetFruits())
+return Fruit
+
+end)()
+
+-- =====================================================================
+-- ===== UFC Hub | UI (WindUI) ==========================================
+-- =====================================================================
+-- This block goes AFTER the logic (it needs the `Fruit` variable).
+
+local UI = {
+    ToggleKey = Enum.KeyCode.LeftControl,
+    -- The UFC images are embedded below (base64): they are written to the
+    -- executor's workspace folder and loaded with getcustomasset.
+    LogoFile = "UFCHub/logo.jpg",
+    LettersFile = "UFCHub/ufc_letters.png",
+    LogoId = "",                -- optional: "rbxassetid://..." if getcustomasset is missing
+    LogoSize = 46,
+}
+
+local LOGO_B64 = table.concat({
+    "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",
+    "AP8A/wD/AP8A/wD/AP8A/wD/AP8A/wD/AP8A/wD/AP8A/wD/AP8A/wD/AP8A/wD/AP8A/wD/AP8A/wD/AP8A/wD/AP8A/wD/AP8A/wD/AP8A/wD/AP8A/wD/AP8A/wD/AP8A/wD/AP8A/wD/AP8A/wD/AP8A/wD/",
+    "AP8A/wD/AP8A/wD/AP8A/wD/AP8A/wD/AP8A/wD/AP8A/wD/AP8A/wD/AP8A/wD/AP8A/wD/AP8A/wD/AP8A/wD/AP8A/wD/AP8A/wD/AP8A/wD/AP8A/wD/AP8A/wD/AP8A/wD/AP8A/wD/AP8A/wD/AP8A/wD/",
+    "AP8A/wD/AP8A/wD/AP8A/wD/AP8A/wD/AP8A/wD/AP8A/wD/AP8A/wD/AP8A/wD/AP8A/wD/AP8A/wD/AP8A/wD/AP8A/wD/AP8A/wD/AP8A/wD/AP8A/wD/AP8A/wD/AP8A/wD/AP8A/wD/AP8A/wD/AP8A/wD/",
+    "AP8A/wD/AP8A/wD/AP8A/wD/AP8A/wD/AP8A/wD/AP8A/wD/AP8A/wD/AP8A/wD/AP8A/wD/AP8A/wDfff5/fe/1fffffeV/zXffffX/AP8A/wD/AP8Ap/8A+f8A3/8A9/8A/wD/AP8A/wDn9/8A/wD/AP8A7/8A",
+    "/wD/AP8A/wBX/wDn/wD/AP8AXv8A/wD/AP8A/wD+/wD/AL3/AP8Av/8A/wD/AP8A73/+3+//APv/ADzzzzzz31//ANf/AP8A/wD/AP8A/wD/AP3/APt/t/8A6f8Af/8A/wD/AO9/X/8Af/8A/wD/AP8A/wD/AP8A",
+    "/f8A+H/3/wD3vf8A/wD/AP8A/b3/AO//AP8A/wD/AP8A/wD/AP8A/wD/APf/AP8A/wD3z/8A+f8A/wD/APf/APn/AP8A/wD/AP8A/wD/AP8A/wD/AP39/wD6f9f/AOX/AP8A/wDX/wD5/wD/APv/AP8A/wD/AP8A",
+    "f/8A/wD/AP8A+Xv/AP8A3/8A/wD/ANf/AP8A/wD/ANf/AP8A/wD/AP8A/ffefdeX/wD32l//AP8A/wB9H33331//AP8A/wD/AP8A/wD/AP8A/wD/AP8A/wD/AP8A/wD/AP8A/wD/AP8A/wD/AP8A/wD/AP8A/wD/",
+    "AP8A/wD/AP8A/wD/AP8A/wD/AP8A/wD/AP8A/wD/AP8A/wD/AP8A/wD/AP8A/wD/AP8A/wD/AP8A/wD/AP8A/wD/AP8A/wD/AP8A/wD/AP8A/wD/AP8A/wD/AP8A/wD/AP8A/wD/AP8A/wD/AP8A/wD/AP8A/wD/",
+    "AP8A/wD/AP8A/wD/AP8A/wD/AP8A/wD/AP8A/wD/AP8A/wD/AP8A/wD/AP8A/wD/AP8A/wD/AP8A/wD/AP8A/wD/AP8A/wD/AP8A/wD/AP8A/wD/AP8A/wD/AP8A/wD/AP8A/wD/AP8A/wD/AP8A/wD/AP8A/wD/",
+    "AP8A/wD/AP8A/wD/AP8A/wD/AP8A/wD/AP8A/wD/AP8A/wD/AP8A/wD/AP8A/wD/AP8A/wD/AP8A/wD/AP8A/wD/AP8A/wD/AP8A/wD/AP8A/wD/AP8A/wD/AP8A/wD/AP8A/wD/AP8A/wD/AP8A/wD/AP8A/wD/",
+    "AP8A/wD/AP8A/wD/AP8A/wD/AP8A/wD/AP8A/wD/AP8A/wD/AP8A/wD/AP8A/wD/AP8A/wD/AP8A/wD/AP8A/wD/AP8A/wD/AP8A/wD/AP8A/wD/AP8A/wD/AP8A/wD/AP8A/wD/AP8A/wD/AP8A/wD/AP8A/wD/",
+    "xAAUEQEAAAAAAAAAAAAAAAAAAACg/9oACAEDAQE/EAAf/8QAHhEAAwADAAIDAAAAAAAAAAAAAAERECAwITFAQYD/2gAIAQIBAT8Q/MjZSibw2UonilKUpS4pSlKUovO7ytV8FclqsQhCEIJDz7IQhOaHlYpSlKUu",
+    "Hlc/rV5WHzXrm8rVaxkZGJfDXrVeB8175vRMvBavKZSlE9/rgtV0XCEZGRkZGTDIyMj2aIRkZGRkYvzL/8QAKhABAAEBBgYCAwEBAQAAAAAAAREhACAxUWFxEDBBgZGhQPGxwfCg0eH/2gAIAQEAAT8Q/wAxMlr4",
+    "SAhKoOpSZfN46dOnTssCioBVpPAbkr1DU5RYBKjjjeOnTp06gb1cMCwIwSS4V4hQObGUFWGJvzjp06dOnTp06dOnTrRgFYrUkouetw0z0mD4JsXFuf0oixchNy5U6dOnTp06dOiENTbgAhXtSuXPheKoYlMjlLP/",
+    "ABeCJjmjkeLxCZGDNaHuwhYgiICHcsu95byTQaQfxMnGOwYZ6A5oiSRNlIx4bOSaKSF9vAJH8RT6DquEVsyohIqfYstjqPtIAAyAoHMltZZSRz9qDAZpeS87RG1xlCZh5HE3LC6QKE6QDvF5kAJK5R1tO1AKzE0H",
+    "hwAAVgAGK9IsRhUDrEV5PNksxtJI7g78ZZ7QhUQjrKHsEUa80kin9ZbVtucI5e+SjrJYAAIg9XoA+nmjAU0ZJvxbAczasfg8r0wPTzCIFNSSbcVjSaUkJmO9G7zlfIstJahtwGockEAPKWxwooxAPPNCQWosVDH6",
+    "s1FtfUZV7rzoOomjExJrB73sN5lcYoPIWZwqqrvxA8C9p3QlreMsj61BqaTxCQvuGORB0gWfY7fY7fY7fY7fY7fY7fY7fY7fY7fY7fY7fY7fY7YmCmwEYnoxPfhGOgf9dfbS8JQZOAHV6RZR1ejj3ot9jt9jt9jt",
+    "9jt9jt9jstbDygzcMFA7xz45JPSFYJ0qG83jhBNWpj+Y4qQgBygl7mxasvIADwF4KlOalfQfDGZMswBH3fDeacpgsYHSRx1Yeh8ZIpIdRAD0WeQQqZAnzW8hTImVLd9HE1ioJScTazM1JvTL7/iLHiyHCybh/L8N",
+    "T2F4hkx6gDtF6VLHSSDDpBd5+MQRX+8NqW14PBFFACsulmEo6iCVHocZ+QGTAxJpA3L0tuRPSQeB34l0UOxGIBZkdOnOKlSpUqVKlSpUqVKmLlySQBMFYSeE0Uusm1dgthLAAGUFC6r5AjCBQ3YFmcVlM1Zn40+r",
+    "PKSI7wxHBcxKfiK7cSVgxaWQGCRy/YF6vQFWkkEmcPi6COEwCTspOaC+RRQAJmciyrMQFQSDxBwI9U+N/l7XmRPZT9D3+PHi7mpQXWj2i8w5Gbuj29pxgQKc6N4NqFAoXtBvrILsgeMo1Qyv6Jh25oJPL8TuLscY",
+    "NUZ1tK2LwcVMuVpPh8YdNGMTQCugKulh5AAKQFPxeJSjHdh58cpoUMGamsLZvBRa6dUMukhZVFKr54LJBwyPhgrYAAIAoc1OwHuv6fsODE5AAEzNIsZWgRQl5m6CKAEqsRrZlm0nVHbA8fGCqdD40Lwm5enSAdEQ",
+    "eLI0aRmSVl3eOKuAIcPqmbzewPYMgI8uMfLErESD0vBmuoFhsVdgq8jbt27du3a8hGdbKVVTqDXhGkTzkhgXeDc3pXhkeM0XtJ2Pjt+nJowXizzSekAzOkI34kL58gg9pZ3JQMJgP1ecVZHiVjVAdo4sKIrSIoz3",
+    "TveACd8QbA8uUTbsyXJuQbK8kOlnkMEZK/jMaEzgWOBBdZV3kzeQYmVcWw7C8Ruy/wDIz3oGnmUABldMW1ZcaLKCIeEOD5gCzViLA/jSIlBO5Zd7z4kmnUR/E8p7uUXWUfy53hOYeOHUaxPXxjEWmcK03aG9L4hq",
+    "jEpUNELXHi2sYSJbdCwnUXptHXES1E1Eu3GWhvLCgvYO8XnbACrlH1af6DL0mg7A5LBB5rA9tgjnx0AA0oXUEEgYO2FgNJGUCbIxGcfjdBVUYtJHS+iN3JkjKQhpMY20Vm9NMAHxA2h3KIE6AUDS8MafOEnt14qX",
+    "oze4f863jQzjNRqzUkm3KYIM+dUIt5DsX4yhyIOlTFasvS2is9FZ6Kz0VnorPRWeitYQhRkkQzUzE4uPOgYkfsDx7fAWPUryAQNq/fiwQGbynuPLeMQie4BImSw7cpow5nAE9jxzpCAx7jpBZVVVWZZz5w1S3Nci",
+    "ZE52Tz6l7uRAozQxdBsziSGKrM+eCYodSsQE2C4YDoAC8GzFdSo8zyjLrABLgZqh25yXmRTgZh0k9ufIv9JJViU1R07kMNpBOQSKDFYH3mdea7OII2owNWC0M2coVOLm6TROGnEVxsUkHHerdyb0kW76GDxZXheZ",
+    "yHteUIGq8JOI2ozRN9AlqLVnSbCCUI1EenMwfBzQmY1oHb4AoiKIyR0sGMcJgOgFg8Fiio6MvjPV1q1atVWg/wAdeNmzGTUaDzZJhTj/AMZbHB6EGMkgJpDZEoplVxdbiItX6DAMFU9bzVq1atQTVBiRIKiGEZGi",
+    "4c0kW4KJtKOwWCLtE+4tS5QWrVq1atWrVrlnpshaEzGRWn+Yr//Z",
+})
+local LETTERS_B64 = table.concat({
+    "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",
+})
+
+local Players = game:GetService("Players")
+local UserInputService = game:GetService("UserInputService")
+local TweenService = game:GetService("TweenService")
+local HttpService = game:GetService("HttpService")
+local GuiService = game:GetService("GuiService")
+local player = Players.LocalPlayer
+local genv = getgenv and getgenv() or _G
+
+-- close any previous UFC Hub window / logo
+if genv.UFCHubUI and genv.UFCHubUI.Destroy then pcall(genv.UFCHubUI.Destroy) end
+pcall(function()
+    local root = (gethui and gethui()) or game:GetService("CoreGui")
+    for _, g in ipairs(root:GetChildren()) do
+        if g.Name == "UFCHubLogo" then g:Destroy() end
+    end
+end)
+
+-- ===== LOAD WINDUI =====
+local WindUI = loadstring(game:HttpGet("https://raw.githubusercontent.com/Footagesus/WindUI/main/dist/main.lua"))()
+
+-- ===== SAVED SETTINGS (webhook and UI options) =====
+local SAVE_FILE = "UFCHub/settings.json"
+local function ensureFolder()
+    if makefolder and isfolder and not isfolder("UFCHub") then pcall(makefolder, "UFCHub") end
+end
+local function loadSettings()
+    if not (isfile and readfile) then return {} end
+    local ok, data = pcall(function()
+        return isfile(SAVE_FILE) and HttpService:JSONDecode(readfile(SAVE_FILE)) or {}
+    end)
+    return ok and type(data) == "table" and data or {}
+end
+local Settings = loadSettings()
+local function saveSettings()
+    if not writefile then return end
+    ensureFolder()
+    pcall(function() writefile(SAVE_FILE, HttpService:JSONEncode(Settings)) end)
+end
+Settings.Webhook = Settings.Webhook or { Url = "", Found = true, Picked = true, Hop = false, ShowName = false }
+if Settings.ToggleKey and Enum.KeyCode[Settings.ToggleKey] then UI.ToggleKey = Enum.KeyCode[Settings.ToggleKey] end
+if tonumber(Settings.LogoSize) then UI.LogoSize = tonumber(Settings.LogoSize) end
+
+-- ===== EMBEDDED IMAGES (base64 -> file -> getcustomasset) =====
+local function b64decode(data)
+    local native = (crypt and (crypt.base64decode or crypt.base64_decode))
+        or base64_decode or (base64 and base64.decode) or (syn and syn.crypt and syn.crypt.base64.decode)
+    if native then
+        local ok, res = pcall(native, data)
+        if ok and type(res) == "string" and #res > 0 then return res end
+    end
+    local chars = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+    local map = {}
+    for i = 1, #chars do map[chars:sub(i, i)] = i - 1 end
+    local out, buf, bits = {}, 0, 0
+    for i = 1, #data do
+        local v = map[data:sub(i, i)]
+        if v then
+            buf = buf * 64 + v
+            bits = bits + 6
+            if bits >= 8 then
+                bits = bits - 8
+                out[#out + 1] = string.char(math.floor(buf / 2 ^ bits) % 256)
+                buf = buf % (2 ^ bits)
+            end
+        end
+    end
+    return table.concat(out)
+end
+
+local function customAsset(file, b64)
+    if not (getcustomasset and writefile) then return nil end
+    local ok, asset = pcall(function()
+        ensureFolder()
+        if not (isfile and isfile(file)) then writefile(file, b64decode(b64)) end
+        return getcustomasset(file)
+    end)
+    if ok and type(asset) == "string" and asset ~= "" then return asset end
+    warn("[UFC Hub] Could not load " .. file .. ": " .. tostring(asset))
+    return nil
+end
+
+local lettersAsset = customAsset(UI.LettersFile, LETTERS_B64)
+
+-- ===== WINDOW =====
+local Window = WindUI:CreateWindow({
+    Title = "UFC Hub",
+    Author = "by Sircilo",
+    Folder = "UFCHub",
+    Icon = lettersAsset or "swords",
+    IconSize = 22,
+    Size = UDim2.fromOffset(580, 460),
+    Theme = "Dark",
+    HideSearchBar = true,
+    OpenButton = { Enabled = false }, -- our own logo button is used instead
+    Topbar = { Height = 44, ButtonsType = "Default" },
+})
+-- We handle the toggle key ourselves: WindUI ignores keys the game already
+-- used (Blox Fruits uses Ctrl). Its own key is removed so they don't clash.
+pcall(function() Window:SetToggleKey(nil) end)
+
+-- WindUI puts the icon in a square and crops it: widen it so "UFC" fits.
+if lettersAsset then
+    task.spawn(function()
+        for _ = 1, 40 do
+            local fixed = false
+            pcall(function()
+                for _, d in ipairs(Window.UIElements.Main:GetDescendants()) do
+                    if d:IsA("ImageLabel") and d.Image == lettersAsset then
+                        d.ScaleType = Enum.ScaleType.Fit
+                        d.ImageColor3 = Color3.new(1, 1, 1)
+                        local holder = d.Parent
+                        if holder and holder:IsA("Frame") then holder.Size = UDim2.fromOffset(48, 18) end
+                        fixed = true
+                    end
+                end
+            end)
+            if fixed then break end
+            task.wait(0.25)
+        end
+    end)
+end
+
+local function toggleWindow()
+    if Window.Closed then Window:Open() else Window:Close() end
+end
+
+local function notify(title, content, icon)
+    pcall(function()
+        WindUI:Notify({ Title = title, Content = content, Icon = icon or "info", Duration = 4 })
+    end)
+end
+
+-- ===== FLOATING LOGO BUTTON =====
+local logoGui = Instance.new("ScreenGui")
+logoGui.Name = "UFCHubLogo"
+logoGui.ResetOnSpawn = false
+logoGui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
+logoGui.DisplayOrder = 999
+pcall(function() logoGui.Parent = (gethui and gethui()) or game:GetService("CoreGui") end)
+if not logoGui.Parent then logoGui.Parent = player:WaitForChild("PlayerGui") end
+
+local logo = Instance.new("ImageButton")
+logo.Name = "Logo"
+logo.Size = UDim2.fromOffset(UI.LogoSize, UI.LogoSize)
+logo.Position = UDim2.new(0, 20, 0.5, -UI.LogoSize / 2)
+logo.BackgroundColor3 = Color3.fromRGB(22, 24, 29)
+logo.AutoButtonColor = false
+logo.BorderSizePixel = 0
+logo.ScaleType = Enum.ScaleType.Crop
+logo.Parent = logoGui
+Instance.new("UICorner", logo).CornerRadius = UDim.new(0, 12)
+local logoScale = Instance.new("UIScale", logo)
+
+local logoImage = customAsset(UI.LogoFile, LOGO_B64) or (UI.LogoId ~= "" and UI.LogoId) or nil
+if logoImage then
+    logo.Image = logoImage
+else
+    -- fallback: white italic "UFC" on a dark background
+    local txt = Instance.new("TextLabel")
+    txt.BackgroundTransparency = 1
+    txt.Size = UDim2.fromScale(1, 1)
+    txt.Text = "UFC"
+    txt.TextColor3 = Color3.fromRGB(245, 246, 248)
+    txt.TextScaled = true
+    txt.FontFace = Font.new("rbxasset://fonts/families/GothamSSm.json", Enum.FontWeight.Black, Enum.FontStyle.Italic)
+    txt.Parent = logo
+    local pad = Instance.new("UIPadding", txt)
+    pad.PaddingLeft, pad.PaddingRight = UDim.new(0.1, 0), UDim.new(0.1, 0)
+    pad.PaddingTop, pad.PaddingBottom = UDim.new(0.28, 0), UDim.new(0.28, 0)
+end
+
+local logoConns = {}
+local function lconnect(signal, fn)
+    local c = signal:Connect(fn)
+    logoConns[#logoConns + 1] = c
+    return c
+end
+
+local function pulse()
+    logoScale.Scale = 0.88
+    TweenService:Create(logoScale, TweenInfo.new(0.18, Enum.EasingStyle.Back, Enum.EasingDirection.Out), { Scale = 1 }):Play()
+end
+
+-- ===== DRAGGING (logo and window) =====
+-- Detected with global UserInputService + mouse position, so it doesn't depend
+-- on button events (which some executors don't deliver inside gethui).
+local function windowFrame()
+    local ok, main = pcall(function() return Window.UIElements.Main end)
+    return ok and typeof(main) == "Instance" and main:IsA("GuiObject") and main or nil
+end
+local function inside(gui, pos, topOnly)
+    if not gui or not gui.Visible then return false end
+    local p, s = gui.AbsolutePosition, gui.AbsoluteSize
+    local h = topOnly and math.min(s.Y, topOnly) or s.Y
+    return pos.X >= p.X and pos.X <= p.X + s.X and pos.Y >= p.Y and pos.Y <= p.Y + h
+end
+local function isPress(i)
+    return i.UserInputType == Enum.UserInputType.MouseButton1 or i.UserInputType == Enum.UserInputType.Touch
+end
+
+do
+    local target, dragStart, startPos, dragged = nil, nil, nil, false
+    local inset = GuiService:GetGuiInset()
+
+    lconnect(UserInputService.InputBegan, function(i)
+        if not isPress(i) then return end
+        local pos = Vector2.new(i.Position.X, i.Position.Y)
+        local main = windowFrame()
+        if inside(logo, pos) or inside(logo, pos - inset) then
+            target = logo
+        elseif main and not Window.Closed and (inside(main, pos, 52) or inside(main, pos - inset, 52)) then
+            target = main
+        else
+            target = nil
+            return
+        end
+        dragStart, startPos, dragged = i.Position, target.Position, false
+    end)
+
+    lconnect(UserInputService.InputChanged, function(i)
+        if not dragStart or not target then return end
+        if i.UserInputType ~= Enum.UserInputType.MouseMovement and i.UserInputType ~= Enum.UserInputType.Touch then return end
+        local delta = i.Position - dragStart
+        if delta.Magnitude > 5 then dragged = true end
+        if dragged then
+            target.Position = UDim2.new(startPos.X.Scale, startPos.X.Offset + delta.X, startPos.Y.Scale, startPos.Y.Offset + delta.Y)
+        end
+    end)
+
+    lconnect(UserInputService.InputEnded, function(i)
+        if not isPress(i) or not target then return end
+        local wasLogo, wasDragged = target == logo, dragged
+        target, dragStart, dragged = nil, nil, false
+        if wasLogo and not wasDragged then
+            pulse()
+            toggleWindow()
+        end
+    end)
+end
+
+-- ===== TOGGLE KEY =====
+-- "gameProcessed" is ignored on purpose: Blox Fruits marks Ctrl as used.
+lconnect(UserInputService.InputBegan, function(i)
+    if i.KeyCode ~= UI.ToggleKey then return end
+    if UserInputService:GetFocusedTextBox() then return end -- typing in chat or an input
+    toggleWindow()
+end)
+
+Window:OnDestroy(function()
+    for _, c in ipairs(logoConns) do c:Disconnect() end
+    logoGui:Destroy()
+end)
+
+-- ===== WEBHOOK =====
+-- ===== FRUIT PICTURES (for the webhook) =====
+-- Blox Fruits wiki pictures (links checked with the wiki's own API).
+local WIKI = "https://static.wikia.nocookie.net/roblox-blox-piece/images/"
+local FRUIT_IMAGE = {
+    Rocket = "c/cb/Rocket_Fruit.png", Spin = "8/88/Spin_Fruit.png", Blade = "0/01/Blade_Fruit.png",
+    Spring = "8/8a/Spring_Fruit.png", Bomb = "4/43/Bomb_Fruit.png", Smoke = "7/7e/Smoke_Fruit.png",
+    Spike = "c/ce/Spike_Fruit.png", Flame = "c/c4/Flame_Fruit.png", Ice = "c/c5/Ice_Fruit.png",
+    Sand = "7/72/Sand_Fruit.png", Dark = "5/5c/Dark_Fruit.png", Eagle = "5/53/Eagle_Fruit.png",
+    Diamond = "8/88/Diamond_Fruit.png", Light = "8/83/Light_Fruit.png", Rubber = "5/5c/Rubber_Fruit.png",
+    Ghost = "8/8c/Ghost_Fruit.png", Magma = "2/27/Magma_Fruit.png", Barrier = "1/19/Barrier_Fruit.png",
+    Revival = "a/a7/Revive_Fruit.png", Revive = "a/a7/Revive_Fruit.png",
+    Quake = "4/42/Quake_Fruit.png", Buddha = "d/df/Buddha_Fruit.png", Love = "b/b3/Love_Fruit.png",
+    Spider = "6/61/Spider_Fruit.png", String = "6/61/Spider_Fruit.png", Creation = "4/44/Creation_Fruit.png",
+    Sound = "b/ba/Sound_Fruit.png", Phoenix = "f/fc/Phoenix_Fruit.png", Portal = "8/8a/Portal_Fruit.png",
+    Lightning = "7/78/Lightning_Fruit.png", Rumble = "7/78/Lightning_Fruit.png", Pain = "4/40/Pain_Fruit.png",
+    Blizzard = "c/c9/Blizzard_Fruit.png", Gravity = "5/5f/Gravity_Fruit.png", Mammoth = "9/95/Mammoth_Fruit.png",
+    ["T-Rex"] = "d/d9/T-Rex_Fruit.png", Dough = "0/02/Dough_Fruit.png", Shadow = "5/58/Shadow_Fruit.png",
+    Venom = "d/d2/Venom_Fruit.png", Control = "1/19/Control_Fruit.png", Gas = "e/ed/Gas_Fruit.png",
+    Spirit = "6/66/Spirit_Fruit.png", Tiger = "1/14/Tiger_Fruit.png", Leopard = "a/a3/Leopard_Fruit.png",
+    Yeti = "2/2f/Yeti_Fruit.png", Kitsune = "6/65/Kitsune_Fruit.png", Dragon = "4/4b/Dragon_%28East%29_Fruit.png",
+    Magnet = "2/2f/Magnet_Fruit.png",
+}
+local function wikiImage(name)
+    local path = FRUIT_IMAGE[name]
+    return path and (WIKI .. path .. "/revision/latest") or nil
+end
+
+-- The fruit's own in-game icon (TextureId of the tool you just picked up), or nil
+local function toolIconId(name)
+    local wanted = tostring(name):lower()
+    for _, container in ipairs({ player:FindFirstChildOfClass("Backpack"), player.Character }) do
+        for _, t in ipairs(container and container:GetChildren() or {}) do
+            if t:IsA("Tool") and t.Name:lower():find(wanted, 1, true) and t.Name:find("Fruit") then
+                local id = tostring(t.TextureId or ""):match("%d+")
+                if id then return id end
+            end
+        end
+    end
+end
+
+local function httpRequest()
+    return request or http_request or (syn and syn.request) or (http and http.request) or (fluxus and fluxus.request)
+end
+
+-- Roblox CDN link for an asset id (Discord always shows these), or nil
+local function robloxImage(assetId)
+    local req = httpRequest()
+    if not (req and assetId) then return nil end
+    local ok, res = pcall(req, {
+        Url = "https://thumbnails.roblox.com/v1/assets?assetIds=" .. assetId .. "&size=420x420&format=Png",
+        Method = "GET",
+    })
+    if not ok or type(res) ~= "table" or type(res.Body) ~= "string" then return nil end
+    local okJson, data = pcall(HttpService.JSONDecode, HttpService, res.Body)
+    local entry = okJson and type(data) == "table" and type(data.data) == "table" and data.data[1]
+    if type(entry) == "table" and entry.state == "Completed" and type(entry.imageUrl) == "string" then
+        return entry.imageUrl
+    end
+end
+
+local function sendWebhook(title, description, color, image)
+    local wh = Settings.Webhook
+    if not wh.Url or wh.Url == "" then return false, "No URL set" end
+    local req = httpRequest()
+    if not req then return false, "Your executor doesn't support request" end
+    local fields = {
+        { name = "Server", value = "`" .. game.JobId .. "`", inline = false },
+        { name = "Players", value = tostring(#Players:GetPlayers()), inline = true },
+        { name = "Fruits collected", value = tostring(Fruit.Collected), inline = true },
+    }
+    if wh.ShowName then table.insert(fields, 1, { name = "Account", value = player.Name, inline = true }) end
+    local body = HttpService:JSONEncode({
+        username = "UFC Hub",
+        embeds = { {
+            title = title,
+            description = description,
+            color = color or 0xE22828,
+            fields = fields,
+            thumbnail = image and { url = image } or nil,
+            footer = { text = "UFC Hub • by Sircilo" },
+            timestamp = DateTime.now():ToIsoDate(),
+        } },
+    })
+    local ok, res = pcall(req, { Url = wh.Url, Method = "POST", Headers = { ["Content-Type"] = "application/json" }, Body = body })
+    if not ok then return false, tostring(res) end
+    return true
+end
+
+-- webhook only for the rarities picked in "Select Rarities" (RJR default: Mythical + Legendary)
+if type(Settings.Webhook.Rarities) ~= "table" then Settings.Webhook.Rarities = { "Mythical", "Legendary" } end
+local RARITY_COLOR = { Mythical = 0xEE2F32, Legendary = 0xD52BE4, Rare = 0x8C52FF, Uncommon = 0x5C8CD3, Common = 0xB3B3B3 }
+Fruit.OnPicked = function(name)
+    if not Settings.Webhook.Picked then return end
+    local rarity = Fruit.RarityOf(name)
+    if not table.find(Settings.Webhook.Rarities, rarity) then return end
+    -- read the icon now, before Auto Store takes the fruit out of the backpack
+    local iconId = toolIconId(name)
+    task.spawn(function()
+        -- the fruit's own Roblox icon first (always shown by Discord), the wiki picture if not
+        local image = robloxImage(iconId) or wikiImage(name)
+        sendWebhook("Fruit collected",
+            ("You picked up **%s Fruit**\nRarity: **%s**"):format(name, rarity), RARITY_COLOR[rarity] or 0x22C55E, image)
+    end)
+end
+Fruit.OnHopCountdown = function(left, reason)
+    local why = reason == "time" and "20 minutes in this server" or "No fruits on the server"
+    if left > 0 then
+        WindUI:Notify({ Title = "Server Hop", Content = why .. "\nHopping server in " .. left .. "s...", Icon = "timer", Duration = 1 })
+    else
+        WindUI:Notify({ Title = "Server Hop", Content = "Hopping server...", Icon = "refresh-cw", Duration = 3 })
+    end
+end
+Fruit.OnUnseat = function()
+    notify("Fruit Pickup", "You sat on a seat by accident, got up", "armchair")
+end
+Fruit.OnSpeed = function(speed, accessory)
+    notify("Flight Speed", accessory and ("%d (speed accessory: %s)"):format(speed, accessory)
+        or ("%d (no speed accessory)"):format(speed), "gauge")
+end
+Fruit.OnHopInfo = function(text)
+    WindUI:Notify({ Title = "Server Hop", Content = text, Icon = "globe", Duration = 3 })
+end
+Fruit.OnAccessory = function(name)
+    if name then
+        notify("Speed Accessory", "Equipped: " .. name, "zap")
+    else
+        notify("Speed Accessory", "No speed accessory could be equipped", "zap-off")
+    end
+end
+
+-- =====================================================================
+-- ===== TAB: FIND FRUIT ================================================
+-- =====================================================================
+local FindTab = Window:Tab({ Title = "Find Fruit", Icon = "apple" })
+
+-- saved options of this tab
+Settings.Find = type(Settings.Find) == "table" and Settings.Find or {}
+local Find = Settings.Find
+if Find.ESP ~= nil then Fruit.Config.ESP = Find.ESP end
+if Find.AutoStore ~= nil then Fruit.Config.AutoStore = Find.AutoStore end
+if Find.AutoGacha ~= nil then Fruit.Config.AutoGacha = Find.AutoGacha end
+if type(Find.Rarities) == "table" then Fruit.SetRarities(Find.Rarities) end
+
+Fruit.OnGacha = function(ok, res)
+    local text
+    if not ok then
+        text = "Failed: " .. tostring(res)
+    elseif type(res) == "table" then
+        local okJson, json = pcall(HttpService.JSONEncode, HttpService, res)
+        text = okJson and json or "Rolled"
+    else
+        text = tostring(res)
+    end
+    if #text > 160 then text = text:sub(1, 160) .. "..." end
+    notify("Auto Gacha", text, "dices")
+end
+
+FindTab:Section({ Title = "Fruit" })
+FindTab:Toggle({
+    Title = "ESP Fruit",
+    Desc = "Shows name, rarity and distance of every fruit",
+    Value = Fruit.Config.ESP,
+    Callback = function(v)
+        Fruit.SetESP(v)
+        Find.ESP = v
+        saveSettings()
+    end,
+})
+FindTab:Toggle({
+    Title = "Auto Store Fruit",
+    Desc = "Stores fruits from your backpack in the fruit inventory",
+    Value = Fruit.Config.AutoStore,
+    Callback = function(v)
+        Fruit.Config.AutoStore = v
+        Find.AutoStore = v
+        saveSettings()
+    end,
+})
+FindTab:Toggle({
+    Title = "Auto Gacha",
+    Desc = "Rolls the fruit gacha every 10 minutes",
+    Value = Fruit.Config.AutoGacha,
+    Callback = function(v)
+        Fruit.Config.AutoGacha = v
+        Find.AutoGacha = v
+        saveSettings()
+    end,
+})
+
+FindTab:Section({ Title = "Fruit Pickup" })
+-- saved: if it was ON, it starts by itself in every server
+if Find.Pickup == true and not Fruit.Config.Enabled then
+    Fruit.Config.Enabled = true -- the toggle shows ON right away
+    task.spawn(function()
+        local t = os.clock()
+        while not (player.Character and player.Character:FindFirstChild("HumanoidRootPart")) and os.clock() - t < 30 do task.wait(0.5) end
+        task.wait(2)
+        if Fruit.Config.Enabled then Fruit.SetEnabled(true) end -- unless turned off meanwhile
+    end)
+end
+FindTab:Toggle({
+    Title = "Start Fruit Pickup",
+    Desc = "Flies to every fruit, picks it up and hops when none are left (saved)",
+    Value = Fruit.Config.Enabled,
+    Callback = function(v)
+        Fruit.SetEnabled(v)
+        Find.Pickup = v and true or false
+        saveSettings()
+    end,
+})
+local selectedRarities = {}
+for _, r in ipairs(Fruit.RarityOrder) do
+    if Fruit.Config.Rarities[r] then selectedRarities[#selectedRarities + 1] = r end
+end
+FindTab:Dropdown({
+    Title = "Only Pick Up Selected Rarities",
+    Desc = "Unselected rarities are ignored and won't block server hop",
+    Values = Fruit.RarityOrder,
+    Value = selectedRarities,
+    Multi = true,
+    AllowNone = true,
+    Callback = function(list)
+        local picked = {}
+        for _, r in ipairs(type(list) == "table" and list or { list }) do picked[#picked + 1] = tostring(r) end
+        Fruit.SetRarities(picked)
+        Find.Rarities = picked
+        saveSettings()
+        if #picked == 0 then notify("Fruit Pickup", "No rarity selected, no fruit will be picked up", "triangle-alert") end
+    end,
+})
+
+FindTab:Section({ Title = "Speed Accessory" })
+FindTab:Toggle({
+    Title = "Auto Speed Accessory",
+    Desc = "Equips any +80% movement speed accessory you own",
+    Value = Fruit.Config.AutoAccessory,
+    Callback = function(v) Fruit.Config.AutoAccessory = v end,
+})
+
+Fruit.Config.Accessory = "" -- always auto-detect
+
+-- =====================================================================
+-- ===== TAB: WEBHOOK ===================================================
+-- =====================================================================
+local HookTab = Window:Tab({ Title = "WebHook", Icon = "webhook" })
+
+HookTab:Section({ Title = "Discord" })
+HookTab:Input({
+    Title = "Webhook URL",
+    Desc = "Saved and kept after server hops",
+    Placeholder = "https://discord.com/api/webhooks/...",
+    Value = Settings.Webhook.Url,
+    ClearTextOnFocus = false,
+    Callback = function(v)
+        Settings.Webhook.Url = (v or ""):gsub("%s", "")
+        saveSettings()
+    end,
+})
+
+local function hookToggle(title, key)
+    HookTab:Toggle({
+        Title = title,
+        Value = Settings.Webhook[key],
+        Callback = function(v) Settings.Webhook[key] = v saveSettings() end,
+    })
+end
+hookToggle("Notify when fruit obtained", "Picked")
+HookTab:Dropdown({
+    Title = "Select Rarities",
+    Desc = "Only these rarities send a message",
+    Values = { "Mythical", "Legendary", "Rare", "Uncommon", "Common" },
+    Value = Settings.Webhook.Rarities,
+    Multi = true,
+    AllowNone = true,
+    Callback = function(list)
+        local picked = {}
+        for _, r in ipairs(type(list) == "table" and list or { list }) do picked[#picked + 1] = tostring(r) end
+        Settings.Webhook.Rarities = picked
+        saveSettings()
+        if #picked == 0 then notify("WebHook", "No rarity selected, no notifications will be sent", "triangle-alert") end
+    end,
+})
+hookToggle("Show my username", "ShowName")
+
+HookTab:Button({
+    Title = "Send Test Message",
+    Icon = "send",
+    Callback = function()
+        -- shows the Dragon picture so you can see the fruit images work in Discord
+        local ok, err = sendWebhook("Test", "UFC Hub webhook is working\nThe picture on the right is how fruits will look",
+            0xE22828, wikiImage("Dragon"))
+        notify("WebHook", ok and "Message sent" or ("Error: " .. tostring(err)), ok and "check" or "x")
+    end,
+})
+
+-- =====================================================================
+-- ===== TAB: CONFIG ====================================================
+-- =====================================================================
+local ConfigTab = Window:Tab({ Title = "Settings", Icon = "settings" })
+
+-- ===== AUTO EXECUTE AFTER HOP =====
+-- No remote loadstring: after teleporting it runs the copy of UFC Hub saved
+-- in the executor's workspace folder (workspace/UFCHub/UFCHub.lua).
+local AUTOEXEC_FILE = "UFCHub/UFCHub.lua"
+local uiConns = {}
+if Settings.AutoExecute == nil then Settings.AutoExecute = true end
+local function queueFn()
+    return queue_on_teleport or queueonteleport or (syn and syn.queue_on_teleport) or (fluxus and fluxus.queue_on_teleport)
+end
+-- The script saves its own code (the build wraps it so it knows its source)
+local savedCopy = false
+if type(genv.UFCHubSource) == "string" and #genv.UFCHubSource > 1000 and writefile then
+    ensureFolder()
+    savedCopy = pcall(writefile, AUTOEXEC_FILE, genv.UFCHubSource)
+end
+-- Runs after the next teleport. It reads settings.json first, so turning
+-- the toggle off later still stops it.
+local QUEUE_CODE = [[
+task.spawn(function()
+    if not game:IsLoaded() then game.Loaded:Wait() end
+    local file = "UFCHub/UFCHub.lua"
+    if not (isfile and isfile(file)) then return end
+    local ok, settings = pcall(readfile, "UFCHub/settings.json")
+    if ok and type(settings) == "string" and settings:find('"AutoExecute":false', 1, true) then return end
+    local src = readfile(file)
+    getgenv().UFCHubSource = src
+    local run, err = loadstring(src, "=UFCHub")
+    if run then run() else warn("[UFC Hub] auto execute: " .. tostring(err)) end
+end)
+]]
+local queued = false
+local function queueReExecute()
+    if not Settings.AutoExecute or queued then return end
+    local queue = queueFn()
+    if not queue or not (isfile and isfile(AUTOEXEC_FILE)) then return end
+    queued = pcall(queue, QUEUE_CODE)
+end
+Fruit.Config.QueueScript = nil -- queued here instead
+queueReExecute() -- queue now: works for any teleport (server hop, Hop Now, sea travel)
+
+-- ===== ANTI AFK =====
+if Settings.AntiAFK == nil then Settings.AntiAFK = true end
+local afkConn
+local function setAntiAFK(on)
+    if afkConn then afkConn:Disconnect() afkConn = nil end
+    if not on then return end
+    local VirtualUser = game:GetService("VirtualUser")
+    afkConn = player.Idled:Connect(function()
+        pcall(function()
+            VirtualUser:CaptureController()
+            VirtualUser:ClickButton2(Vector2.new())
+        end)
+    end)
+end
+setAntiAFK(Settings.AntiAFK)
+
+ConfigTab:Section({ Title = "Config" })
+ConfigTab:Toggle({
+    Title = "Auto Execute After Hop",
+    Desc = "Runs UFC Hub again by itself after hopping",
+    Value = Settings.AutoExecute,
+    Callback = function(v)
+        Settings.AutoExecute = v
+        saveSettings()
+        if not v then return end
+        if not queueFn() then
+            notify("Auto Execute", "Your executor has no queue_on_teleport, it can't run after hopping", "triangle-alert")
+        elseif not (isfile and isfile(AUTOEXEC_FILE)) then
+            notify("Auto Execute", "Couldn't save a copy of the script (writefile failed)", "file-warning")
+        else
+            queueReExecute()
+        end
+    end,
+})
+if Settings.PortalTravel ~= nil and not Fruit.Config.Enabled then Fruit.Config.PortalTravel = Settings.PortalTravel end
+Fruit.OnPortal = function(kind)
+    if kind == "used" then
+        notify("Portal C Travel", "Teleported to the Gateway spot closest to the fruit, flying the rest", "orbit")
+    else
+        notify("Portal C Travel", "The Gateway window didn't open, flying instead. Turn the toggle off and on to retry", "triangle-alert")
+    end
+end
+ConfigTab:Toggle({
+    Title = "Use Portal C Travel",
+    Desc = "Uses the Portal fruit's C move to reach far away fruits (needs Portal in your inventory)",
+    Value = Fruit.Config.PortalTravel,
+    Callback = function(v)
+        Fruit.SetPortalTravel(v)
+        Settings.PortalTravel = v
+        saveSettings()
+        if v and not Fruit.HasPortal() then
+            notify("Portal C Travel", "You don't have the Portal fruit equipped or in your backpack", "triangle-alert")
+        end
+    end,
+})
+ConfigTab:Toggle({
+    Title = "Anti AFK",
+    Desc = "Prevents the 20 minute idle kick",
+    Value = Settings.AntiAFK,
+    Callback = function(v)
+        Settings.AntiAFK = v
+        saveSettings()
+        setAntiAFK(v)
+    end,
+})
+
+-- ===== THEME =====
+local themeNames = {}
+pcall(function()
+    for name in pairs(WindUI:GetThemes()) do themeNames[#themeNames + 1] = name end
+end)
+if #themeNames == 0 then themeNames = { "Dark", "Light", "Rose", "Plant", "Red", "Indigo", "Sky", "Violet", "Amber", "Emerald", "Midnight", "Crimson" } end
+table.sort(themeNames)
+Settings.Theme = type(Settings.Theme) == "string" and Settings.Theme or "Dark"
+pcall(function() WindUI:SetTheme(Settings.Theme) end)
+
+ConfigTab:Section({ Title = "Interface" })
+ConfigTab:Dropdown({
+    Title = "UI Theme",
+    Values = themeNames,
+    Value = Settings.Theme,
+    Callback = function(v)
+        v = type(v) == "table" and v[1] or v
+        Settings.Theme = tostring(v)
+        saveSettings()
+        pcall(function() WindUI:SetTheme(Settings.Theme) end)
+    end,
+})
+ConfigTab:Keybind({
+    Title = "Hotkey",
+    Desc = "Opens / minimizes the UI",
+    Value = UI.ToggleKey.Name,
+    Callback = function(key)
+        local code = typeof(key) == "EnumItem" and key or Enum.KeyCode[tostring(key)]
+        if code then
+            UI.ToggleKey = code
+            Settings.ToggleKey = code.Name
+            saveSettings()
+        end
+    end,
+})
+ConfigTab:Slider({
+    Title = "Logo Size",
+    Step = 2,
+    Value = { Min = 30, Max = 80, Default = UI.LogoSize },
+    Callback = function(v)
+        v = tonumber(v) or UI.LogoSize
+        logo.Size = UDim2.fromOffset(v, v)
+        Settings.LogoSize = v
+        saveSettings()
+    end,
+})
+
+ConfigTab:Section({ Title = "Game" })
+if Settings.Team == "Marines" or Settings.Team == "Pirates" then Fruit.Config.Team = Settings.Team end
+Fruit.OnTeam = function(name) notify("Team", "Joined " .. tostring(name), "flag") end
+ConfigTab:Dropdown({
+    Title = "Team On Join",
+    Desc = "Picked automatically when the script runs",
+    Values = { "Marines", "Pirates" },
+    Value = Fruit.Config.Team,
+    Callback = function(v)
+        v = type(v) == "table" and v[1] or v
+        Fruit.Config.Team = tostring(v)
+        Settings.Team = Fruit.Config.Team
+        saveSettings()
+        Fruit.EnsureTeam()
+    end,
+})
+
+-- ===== SERVER HOP REGIONS =====
+ConfigTab:Section({ Title = "Server Hop" })
+local hopRegions = {}
+for _, r in ipairs(type(Settings.HopRegions) == "table" and Settings.HopRegions or {}) do
+    hopRegions[#hopRegions + 1] = tostring(r)
+end
+if #hopRegions == 0 then hopRegions = { "Random" } end
+Fruit.SetRegions(hopRegions)
+
+-- "Random" always first, then every region (saved ones too, so they never disappear)
+local function regionValues(found)
+    local seen, values = { Random = true }, { "Random" }
+    local rest = {}
+    for _, r in ipairs(found or {}) do if not seen[r] then seen[r] = true rest[#rest + 1] = r end end
+    for _, r in ipairs(hopRegions) do if not seen[r] then seen[r] = true rest[#rest + 1] = r end end
+    table.sort(rest)
+    for _, r in ipairs(rest) do values[#values + 1] = r end
+    return values
+end
+
+local regionDropdown = ConfigTab:Dropdown({
+    Title = "Server Hop Regions",
+    Desc = "Hops only to the selected regions. Random = any region (ignores the others)",
+    Values = regionValues(),
+    Value = hopRegions,
+    Multi = true,
+    AllowNone = true,
+    Callback = function(list)
+        local picked = {}
+        for _, r in ipairs(type(list) == "table" and list or { list }) do picked[#picked + 1] = tostring(r) end
+        if #picked == 0 then picked = { "Random" } end -- nothing selected = any region
+        hopRegions = picked
+        Fruit.SetRegions(picked)
+        Settings.HopRegions = picked
+        saveSettings()
+    end,
+})
+
+local scanningRegions = false
+local function refreshRegions(announce)
+    if scanningRegions then return end
+    scanningRegions = true
+    task.spawn(function()
+        local ok, found = pcall(Fruit.ScanRegions)
+        scanningRegions = false
+        if not ok or type(found) ~= "table" or #found == 0 then
+            if announce then notify("Server Hop", "Couldn't read the regions from the Server Browser", "triangle-alert") end
+            return
+        end
+        local keep = table.clone(hopRegions)
+        pcall(function() regionDropdown:Refresh(regionValues(found)) end)
+        pcall(function() regionDropdown:Select(keep) end)
+        hopRegions = keep
+        Fruit.SetRegions(keep)
+        if announce then notify("Server Hop", ("%d regions found"):format(#found), "globe") end
+    end)
+end
+ConfigTab:Button({
+    Title = "Refresh Regions",
+    Desc = "Reads every region from the game's Server Browser again",
+    Icon = "refresh-cw",
+    Callback = function() refreshRegions(true) end,
+})
+refreshRegions(false) -- fills the list when the script starts
+
+-- ===== INIT =====
+genv.UFCHubUI = {
+    Window = Window,
+    Destroy = function()
+        pcall(function() Window:Destroy() end)
+        pcall(function() logoGui:Destroy() end)
+        for _, c in ipairs(uiConns) do pcall(function() c:Disconnect() end) end
+        setAntiAFK(false)
+    end,
+}
+pcall(function() FindTab:Select() end)
+notify("UFC Hub", "Loaded | " .. UI.ToggleKey.Name .. " or the logo to open/minimize", "swords")
+]==]
+;(getgenv and getgenv() or _G).UFCHubSource = UFC_SOURCE
+
+do
+    local run, err = loadstring(UFC_SOURCE, "=UFCHub")
+    if not run then warn("[UFC Hub] " .. tostring(err)) return end
+    run()
+end
